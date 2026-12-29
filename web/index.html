@@ -585,10 +585,14 @@
       body.scrollTop = body.scrollHeight;
     }
 
+    function apiHeaders(extra = {}) {
+      return Object.assign({ 'X-Dara-Token': window.__DARA_TOKEN__ || '' }, extra);
+    }
+
     async function updateSettings(patch) {
       const r = await fetch('/api/settings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(patch)
       });
       applyState(await r.json());
@@ -607,7 +611,7 @@
 
       const r = await fetch('/api/exec', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ command: trimmed, confirm_token: confirmToken })
       });
       const res = await r.json();
@@ -675,7 +679,7 @@
     });
 
     // Boot
-    fetch('/api/state').then(r => r.json()).then(data => {
+    fetch('/api/state', { headers: apiHeaders() }).then(r => r.json()).then(data => {
       applyState(data);
       const body = document.getElementById('term-body');
       body.innerHTML = `<div style="opacity:.75;margin-bottom:12px;">Dara Localhost Playground connected to <strong>build/dara</strong> (409 KB native binary).<br/>Type commands below or click any one-click test on the right.</div>`;

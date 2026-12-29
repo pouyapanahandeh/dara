@@ -2,6 +2,7 @@
 set -euo pipefail
 
 # Dara Clean Zero-Trace Uninstaller
+# Hardened for DARA-14: preserves dotfile symlinks (GNU Stow / Nix Home Manager) and file modes
 PREFIX="${HOME}/.local"
 PURGE_CONFIG=0
 
@@ -22,10 +23,12 @@ rm -rf "${PREFIX}/share/dara"
 
 for rc in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.config/fish/config.fish"; do
   if [[ -f "${rc}" ]] && grep -Fq "# dara-managed" "${rc}"; then
-    tmp="${rc}.dara.tmp"
+    tmp="$(umask 0077 && mktemp "${TMPDIR:-/tmp}/dara-uninstall.XXXXXX")"
     grep -Fv "# dara-managed" "${rc}" > "${tmp}" || true
-    mv "${tmp}" "${rc}"
-    echo "==> Removed dara-managed hook from ${rc}"
+    # DARA-14: Write back through existing file/symlink without replacing symlink inode or permissions
+    cat "${tmp}" > "${rc}"
+    rm -f "${tmp}"
+    echo "==> Removed dara-managed hook from ${rc} (preserved symlink/permissions)"
   fi
 done
 

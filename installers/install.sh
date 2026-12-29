@@ -2,10 +2,7 @@
 set -euo pipefail
 
 # Dara Verified Installer (Supports both remote `curl | bash` and local repo builds)
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/pouyapanahandeh/dara/main/installers/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/pouyapanahandeh/dara/main/installers/install.sh | bash -s -- --shell zsh
-#   ./installers/install.sh [--prefix DIR] [--shell none|zsh|bash|fish] [--non-interactive] [--version latest|vX.Y.Z]
+# Hardened for DARA-07 (fail-closed SHA-256 verification) & DARA-08 (0700/0600 backup permissions)
 
 REPO="pouyapanahandeh/dara"
 PREFIX="${HOME}/.local"
@@ -16,7 +13,9 @@ BACKUP_DIR="${HOME}/.config/dara/backups/$(date +%Y%m%d-%H%M%S)"
 TMP_WORK=""
 
 cleanup() {
-  [[ -n "${TMP_WORK}" && -d "${TMP_WORK}" ]] && rm -rf "${TMP_WORK}"
+  local ec=$?
+  [[ -n "${TMP_WORK}" && -d "${TMP_WORK}" ]] && rm -rf "${TMP_WORK}" || true
+  return ${ec}
 }
 trap cleanup EXIT
 
@@ -32,6 +31,13 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
+# DARA-07: Strictly validate version identifier to prevent URL path injection (Bash 3.2+ safe regex var)
+VER_RE='^(latest|v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?)$'
+if [[ ! "${VERSION}" =~ ${VER_RE} ]]; then
+  echo "ERROR: Invalid --version '${VERSION}'. Expected 'latest' or 'vX.Y.Z'." >&2
+  exit 2
+fi
 
 sha256_of() {
   if command -v shasum >/dev/null 2>&1; then
@@ -55,7 +61,6 @@ detect_target() {
   echo "${os}-${arch}"
 }
 
-# Detect if running from inside a local Dara repository checkout
 LOCAL_ROOT=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,6 +76,7 @@ INSTALLED_FROM_RELEASE=0
 if [[ -z "${LOCAL_ROOT}" ]] && command -v curl >/dev/null 2>&1; then
   TARGET="$(detect_target)"
   TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/dara-install.XXXXXX")"
+  chmod 0700 "${TMP_WORK}"
   if [[ "${VERSION}" == "latest" ]]; then
     REL_BASE="https://github.com/${REPO}/releases/latest/download"
   else
@@ -79,31 +85,49 @@ if [[ -z "${LOCAL_ROOT}" ]] && command -v curl >/dev/null 2>&1; then
   TARBALL="dara-${TARGET}.tar.gz"
 
   echo "==> Checking for verified release archive (${TARBALL})..."
-  if curl -fsSL "${REL_BASE}/checksums.sha256" -o "${TMP_WORK}/checksums.sha256" 2>/dev/null \
-     && curl -fsSL "${REL_BASE}/${TARBALL}" -o "${TMP_WORK}/${TARBALL}" 2>/dev/null; then
-    EXPECTED="$(grep " ${TARBALL}\$" "${TMP_WORK}/checksums.sha256" | awk '{print $1}' | head -n 1 || true)"
-    ACTUAL="$(sha256_of "${TMP_WORK}/${TARBALL}")"
-    if [[ -n "${EXPECTED}" && "${EXPECTED}" == "${ACTUAL}" ]]; then
-      echo "==> Release SHA-256 verified (${ACTUAL:0:16}...)."
-      tar -xzf "${TMP_WORK}/${TARBALL}" -C "${TMP_WORK}"
-      cp "${TMP_WORK}/dara" "${PREFIX}/bin/dara"
-      chmod 0755 "${PREFIX}/bin/dara"
-      rm -rf "${PREFIX}/share/dara/builtins"
-      cp -R "${TMP_WORK}/builtins" "${PREFIX}/share/dara/builtins"
-      INSTALLED_FROM_RELEASE=1
-    else
-      echo "WARN: Release checksum mismatch or missing entry; falling back to verified source build." >&2
+  SUM_HTTP="$(curl -sSL -w "%{http_code}" "${REL_BASE}/checksums.sha256" -o "${TMP_WORK}/checksums.sha256" 2>/dev/null || echo "000")"
+  TAR_HTTP="$(curl -sSL -w "%{http_code}" "${REL_BASE}/${TARBALL}" -o "${TMP_WORK}/${TARBALL}" 2>/dev/null || echo "000")"
+
+  if [[ "${TAR_HTTP}" == "200" ]]; then
+    # DARA-07: Fail CLOSED if release archive exists but checksum file is missing or SHA-256 mismatches!
+    if [[ "${SUM_HTTP}" != "200" ]]; then
+      echo "ERROR: Release archive found without checksums.sha256 (HTTP ${SUM_HTTP}). Aborting for safety." >&2
+      exit 1
     fi
+    EXPECTED="$(grep -E " ${TARBALL}\$" "${TMP_WORK}/checksums.sha256" | awk '{print $1}' | head -n 1 || true)"
+    ACTUAL="$(sha256_of "${TMP_WORK}/${TARBALL}")"
+    if [[ -z "${EXPECTED}" || "${EXPECTED}" != "${ACTUAL}" ]]; then
+      echo "ERROR: SHA-256 checksum verification FAILED for ${TARBALL}!" >&2
+      echo "       Expected: ${EXPECTED:-<missing>}" >&2
+      echo "       Actual:   ${ACTUAL}" >&2
+      echo "       Aborting installation (refusing unverified fallback)." >&2
+      exit 1
+    fi
+    echo "==> Release SHA-256 verified (${ACTUAL:0:16}...)."
+    tar -xzf "${TMP_WORK}/${TARBALL}" -C "${TMP_WORK}"
+    cp "${TMP_WORK}/dara" "${PREFIX}/bin/dara"
+    chmod 0755 "${PREFIX}/bin/dara"
+    rm -rf "${PREFIX}/share/dara/builtins"
+    cp -R "${TMP_WORK}/builtins" "${PREFIX}/share/dara/builtins"
+    INSTALLED_FROM_RELEASE=1
+  elif [[ "${TAR_HTTP}" == "404" ]]; then
+    echo "==> No prebuilt release archive published for ${TARGET} (${VERSION}); building from source..."
+  else
+    echo "ERROR: Unexpected HTTP status ${TAR_HTTP} while fetching release archive. Aborting." >&2
+    exit 1
   fi
 fi
 
-# 2. Local checkout or fallback source build (zero external dependencies: C++20 + system sqlite3)
+# 2. Local checkout or 404 source build
 if [[ "${INSTALLED_FROM_RELEASE}" -eq 0 ]]; then
   BUILD_ROOT="${LOCAL_ROOT}"
   if [[ -z "${BUILD_ROOT}" ]]; then
     [[ -z "${TMP_WORK}" ]] && TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/dara-install.XXXXXX")"
+    chmod 0700 "${TMP_WORK}"
+    CLONE_BRANCH=()
+    [[ "${VERSION}" != "latest" ]] && CLONE_BRANCH=(--branch "${VERSION}")
     echo "==> Cloning https://github.com/${REPO}.git..."
-    git clone --depth 1 "https://github.com/${REPO}.git" "${TMP_WORK}/repo"
+    git clone --depth 1 "${CLONE_BRANCH[@]+"${CLONE_BRANCH[@]}"}" "https://github.com/${REPO}.git" "${TMP_WORK}/repo"
     BUILD_ROOT="${TMP_WORK}/repo"
   fi
 
@@ -121,13 +145,13 @@ if [[ "${INSTALLED_FROM_RELEASE}" -eq 0 ]]; then
 
   INSTALLED_SUM="$(sha256_of "${PREFIX}/bin/dara")"
   if [[ "${CHECKSUM}" != "${INSTALLED_SUM}" ]]; then
-    echo "ERROR: Checksum verification failed after copy!" >&2
+    echo "ERROR: Post-copy integrity verification failed!" >&2
     exit 1
   fi
-  echo "==> Binary checksum verified."
+  echo "==> Binary integrity verified."
 fi
 
-# Initialize default config and SHA-256 module lockfile
+# Initialize default config and SHA-256 module lockfile (0600 enforced by Dara)
 "${PREFIX}/bin/dara" config init
 "${PREFIX}/bin/dara" module lock
 
@@ -152,10 +176,14 @@ hook_shell() {
     *) echo "Unsupported shell adapter: ${sh_name}" >&2; return 1 ;;
   esac
 
-  mkdir -p "$(dirname "${rc_file}")" "${BACKUP_DIR}"
+  # DARA-08: Restrict backup directory & backup file permissions to owner-only (0700 / 0600)
+  (umask 0077 && mkdir -p "$(dirname "${rc_file}")" "${BACKUP_DIR}")
+  chmod 0700 "${BACKUP_DIR}"
   if [[ -f "${rc_file}" ]]; then
-    cp "${rc_file}" "${BACKUP_DIR}/$(basename "${rc_file}").bak"
-    echo "==> Backed up ${rc_file} -> ${BACKUP_DIR}/"
+    local bak_file="${BACKUP_DIR}/$(basename "${rc_file}").bak"
+    (umask 0077 && cp "${rc_file}" "${bak_file}")
+    chmod 0600 "${bak_file}"
+    echo "==> Backed up ${rc_file} -> ${bak_file} (0600)"
   fi
   if ! grep -Fq "# dara-managed" "${rc_file}" 2>/dev/null; then
     printf '\n%s\n' "${hook_line}" >> "${rc_file}"
