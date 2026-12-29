@@ -9,24 +9,27 @@ jobs:
   build-and-test:
     strategy:
       matrix:
-        os: [macos-15-intel, ubuntu-latest]
+        include:
+          - os: ubuntu-latest
+            cxx: g++
+            pkg: g++
+          - os: ubuntu-latest
+            cxx: clang++
+            pkg: clang
+          - os: ubuntu-24.04-arm
+            cxx: clang++
+            pkg: clang
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y g++ libsqlite3-dev zsh
+      - name: Install compiler and test dependencies
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.pkg }} libsqlite3-dev zsh
 
-      - name: Build Dara
-        run: |
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            make CXX=g++
-          else
-            make
-          fi
+      - name: Build Dara (${{ matrix.cxx }})
+        run: make CXX=${{ matrix.cxx }}
 
-      - name: Run full test suite
+      - name: Run full 83-check test & security regression suite
         run: make test
 
       - name: Benchmark cold prompt latency
