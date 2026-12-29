@@ -16,6 +16,8 @@ std::string replace_all(std::string s, const std::string& from, const std::strin
 
 std::string json_escape(const std::string& s);
 std::string strip_ansi(const std::string& s);
+std::string sanitize_terminal_text(const std::string& s);
+bool is_safe_identifier(const std::string& s);
 std::string expand_home(const std::string& path);
 std::string contract_home(const std::string& path);
 
@@ -57,7 +59,8 @@ ExecResult exec_capture(
     const std::vector<std::string>& argv,
     int timeout_ms = 50,
     const std::string& stdin_data = "",
-    const std::optional<std::vector<std::string>>& env_override = std::nullopt
+    const std::optional<std::vector<std::string>>& env_override = std::nullopt,
+    bool forbid_file_writes = false
 );
 
 } // namespace dara

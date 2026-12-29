@@ -20,10 +20,37 @@ std::string wrap_esc(const std::string& seq, ShellWrap wrap) {
     return seq;
 }
 
+// DARA-10: Allow only pure SGR color sequences (\033[<digits;>m) from custom themes
+bool is_safe_sgr_ansi(const std::string& seq) {
+    if (seq.size() < 3 || seq.size() > 36) return false;
+    if (seq[0] != '\033' || seq[1] != '[' || seq.back() != 'm') return false;
+    for (size_t i = 2; i + 1 < seq.size(); ++i) {
+        char c = seq[i];
+        if (!((c >= '0' && c <= '9') || c == ';')) return false;
+    }
+    return true;
+}
+
+// DARA-03: Sanitize dynamic text and escape shell-specific prompt expansion metacharacters
+std::string safe_prompt_text(const std::string& raw, ShellWrap wrap) {
+    std::string s = sanitize_terminal_text(raw);
+    if (wrap == ShellWrap::Zsh) {
+        s = replace_all(s, "%", "%%");
+    } else if (wrap == ShellWrap::Bash) {
+        s = replace_all(s, "\\", "\\\\");
+        s = replace_all(s, "$", "\\$");
+        s = replace_all(s, "`", "\\`");
+    }
+    return s;
+}
+
 std::string color_name_to_ansi(const std::string& name, const std::string& fallback) {
     std::string k = to_lower(trim(name));
     if (k.empty()) return fallback;
-    if (starts_with(k, "\\033") || starts_with(k, "\033")) return replace_all(k, "\\033", "\033");
+    if (starts_with(k, "\\033") || starts_with(k, "\033")) {
+        std::string unesc = replace_all(trim(name), "\\033", "\033");
+        return is_safe_sgr_ansi(unesc) ? unesc : fallback;
+    }
     if (k == "blue") return "\033[1;38;5;75m";
     if (k == "cobalt") return "\033[1;38;5;26m";
     if (k == "purple" || k == "violet") return "\033[38;5;141m";
@@ -50,6 +77,8 @@ std::string paint(const std::string& text, const std::string& ansi, ShellWrap wr
 }
 
 std::string find_theme_file(const std::string& name) {
+    // DARA-10: Prevent path traversal in theme names
+    if (!is_safe_identifier(name)) return "";
     std::vector<std::string> candidates = {
         config_dir() + "/themes/" + name + ".toml",
         binary_dir() + "/builtins/themes/" + name + ".toml",
@@ -136,10 +165,10 @@ ThemeStyle load_theme(const std::string& name, SessionMode mode) {
         if (doc.load_file(tf)) {
             t.layout = doc.get_string("theme.layout", t.layout);
             t.use_color = doc.get_bool("theme.use_color", t.use_color);
-            t.glyph_prompt = doc.get_string("glyphs.prompt", t.glyph_prompt);
-            t.glyph_prompt_ascii = doc.get_string("glyphs.prompt_ascii", t.glyph_prompt_ascii);
-            t.glyph_top = doc.get_string("glyphs.top", t.glyph_top);
-            t.glyph_bot = doc.get_string("glyphs.bottom", t.glyph_bot);
+            t.glyph_prompt = sanitize_terminal_text(doc.get_string("glyphs.prompt", t.glyph_prompt));
+            t.glyph_prompt_ascii = sanitize_terminal_text(doc.get_string("glyphs.prompt_ascii", t.glyph_prompt_ascii));
+            t.glyph_top = sanitize_terminal_text(doc.get_string("glyphs.top", t.glyph_top));
+            t.glyph_bot = sanitize_terminal_text(doc.get_string("glyphs.bottom", t.glyph_bot));
 
             t.color_dir = color_name_to_ansi(doc.get_string("colors.dir"), t.color_dir);
             t.color_git = color_name_to_ansi(doc.get_string("colors.git"), t.color_git);
@@ -186,12 +215,12 @@ std::string render_prompt(const ContextSnapshot& ctx, const Config& cfg, const P
 
     // Agent / CI compact, deterministic, zero-bloat prompt
     if (ctx.mode == SessionMode::Agent || ctx.mode == SessionMode::Ci || t.layout == "agent-plain") {
-        std::string base = ctx.cwd_short;
+        std::string base = safe_prompt_text(ctx.cwd_short, input.wrap);
         auto slash = base.find_last_of('/');
         if (slash != std::string::npos && slash + 1 < base.size()) base = base.substr(slash + 1);
         out << "dara:" << base;
         if (ctx.git.is_repo && !ctx.git.branch.empty()) {
-            out << "[" << ctx.git.branch << (ctx.git.dirty ? "*" : "") << "]";
+            out << "[" << safe_prompt_text(ctx.git.branch, input.wrap) << (ctx.git.dirty ? "*" : "") << "]";
         }
         if (ctx.cloud.is_prod) out << "[PROD]";
         if (input.last_exit_code != 0) out << "[err:" << input.last_exit_code << "]";
@@ -202,7 +231,7 @@ std::string render_prompt(const ContextSnapshot& ctx, const Config& cfg, const P
 
     // Prod Context Warning Banner for Humans
     if (ctx.cloud.is_prod && cfg.security_prod_context_banner) {
-        std::string banner = (ascii ? "[!] PROD CONTEXT: " : "⚠ PROD CONTEXT: ") + ctx.cloud.prod_reason;
+        std::string banner = (ascii ? "[!] PROD CONTEXT: " : "⚠ PROD CONTEXT: ") + safe_prompt_text(ctx.cloud.prod_reason, input.wrap);
         out << paint(" " + banner + " ", "\033[1;37;48;5;160m", input.wrap, t.use_color) << "\n";
     }
 
@@ -214,15 +243,16 @@ std::string render_prompt(const ContextSnapshot& ctx, const Config& cfg, const P
 
     if (has_seg("dir")) {
         std::string icon = ascii ? "" : "◆ ";
+        std::string safe_dir = safe_prompt_text(ctx.cwd_short, input.wrap);
         if (t.layout == "powerline") {
-            left_parts.push_back(paint(" " + icon + ctx.cwd_short + " ", t.color_dir, input.wrap, t.use_color));
+            left_parts.push_back(paint(" " + icon + safe_dir + " ", t.color_dir, input.wrap, t.use_color));
         } else {
-            left_parts.push_back(paint(icon + ctx.cwd_short, t.color_dir, input.wrap, t.use_color));
+            left_parts.push_back(paint(icon + safe_dir, t.color_dir, input.wrap, t.use_color));
         }
     }
 
     if (has_seg("git") && ctx.git.is_repo && !ctx.git.branch.empty()) {
-        std::string gtxt = (ascii ? "git:" : "⎇ ") + ctx.git.branch;
+        std::string gtxt = (ascii ? "git:" : "⎇ ") + safe_prompt_text(ctx.git.branch, input.wrap);
         if (ctx.git.dirty) gtxt += "*";
         if (ctx.git.ahead > 0) gtxt += (ascii ? " +" : " ↑") + std::to_string(ctx.git.ahead);
         if (ctx.git.behind > 0) gtxt += (ascii ? " -" : " ↓") + std::to_string(ctx.git.behind);
@@ -253,6 +283,7 @@ std::string render_prompt(const ContextSnapshot& ctx, const Config& cfg, const P
         else if (!ctx.cloud.aws_profile.empty()) ctxt = "aws:" + ctx.cloud.aws_profile;
         else if (!ctx.cloud.gcp_project.empty()) ctxt = "gcp:" + ctx.cloud.gcp_project;
         if (!ctxt.empty()) {
+            ctxt = safe_prompt_text(ctxt, input.wrap);
             if (t.layout == "powerline") {
                 left_parts.push_back(paint(" " + ctxt + " ", t.color_cloud, input.wrap, t.use_color));
             } else {
@@ -264,7 +295,7 @@ std::string render_prompt(const ContextSnapshot& ctx, const Config& cfg, const P
     for (const auto& ex : input.extra_segments) {
         if (!ex.text.empty()) {
             std::string c = color_name_to_ansi(ex.color, t.color_muted);
-            left_parts.push_back(paint(ex.text, c, input.wrap, t.use_color));
+            left_parts.push_back(paint(safe_prompt_text(ex.text, input.wrap), c, input.wrap, t.use_color));
         }
     }
 

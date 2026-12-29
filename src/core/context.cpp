@@ -19,11 +19,13 @@ std::string find_git_dir(const std::string& start_dir, std::string& out_root) {
             return dotgit;
         }
         if (file_exists(dotgit)) {
-            // Submodule or worktree gitdir pointer
+            // Submodule or worktree gitdir pointer (DARA-03: validate path & reject control chars)
             auto content = read_file_text(dotgit);
             if (content && starts_with(*content, "gitdir:")) {
                 std::string gd = trim(content->substr(7));
-                if (!gd.empty() && gd[0] != '/') gd = cur + "/" + gd;
+                if (gd != sanitize_terminal_text(gd) || gd.empty()) return "";
+                if (gd[0] != '/') gd = cur + "/" + gd;
+                if (!dir_exists(gd) || !file_exists(gd + "/HEAD")) return "";
                 out_root = cur;
                 return gd;
             }
@@ -61,8 +63,10 @@ GitInfo collect_git(const std::string& cwd, int timeout_ms, bool include_status)
     }
 
     if (include_status && timeout_ms > 0) {
+        // DARA-03: Disable core.fsmonitor and hooks so untrusted .git/config cannot execute code on prompt render
         auto r = exec_capture(
-            {"git", "-C", g.root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-uno"},
+            {"git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+             "-C", g.root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-uno"},
             timeout_ms
         );
         if (r.exit_code == 0 && !r.timed_out) {
@@ -95,6 +99,8 @@ GitInfo collect_git(const std::string& cwd, int timeout_ms, bool include_status)
         }
     }
 
+    g.branch = sanitize_terminal_text(g.branch);
+    g.sha_short = sanitize_terminal_text(g.sha_short);
     return g;
 }
 
@@ -158,6 +164,10 @@ CloudInfo collect_cloud() {
             }
         }
     }
+
+    c.aws_profile = sanitize_terminal_text(c.aws_profile);
+    c.gcp_project = sanitize_terminal_text(c.gcp_project);
+    c.k8s_context = sanitize_terminal_text(c.k8s_context);
 
     if (looks_like_prod(c.aws_profile)) {
         c.is_prod = true;

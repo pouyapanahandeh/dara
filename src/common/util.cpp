@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sstream>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -121,6 +123,37 @@ std::string strip_ansi(const std::string& s) {
         out.push_back(s[i++]);
     }
     return out;
+}
+
+// DARA-03: Strip all C0/DEL/C1 control characters so dynamic strings can never
+// inject terminal ANSI/OSC escapes, clipboard writes, or spoofed OSC 133 frames.
+std::string sanitize_terminal_text(const std::string& s) {
+    std::string stripped = strip_ansi(s);
+    std::string out;
+    out.reserve(stripped.size());
+    for (size_t i = 0; i < stripped.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(stripped[i]);
+        if (c < 0x20 || c == 0x7F) continue;
+        // Filter raw UTF-8 C1 control block U+0080..U+009F (0xC2 0x80..0x9F)
+        if (c == 0xC2 && i + 1 < stripped.size()) {
+            unsigned char nxt = static_cast<unsigned char>(stripped[i + 1]);
+            if (nxt >= 0x80 && nxt <= 0x9F) {
+                i++;
+                continue;
+            }
+        }
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+// DARA-04 / DARA-10: Strict identifier validation preventing path traversal & TOML injection
+bool is_safe_identifier(const std::string& s) {
+    if (s.empty() || s.size() > 64) return false;
+    for (unsigned char c : s) {
+        if (!(std::isalnum(c) || c == '-' || c == '_')) return false;
+    }
+    return true;
 }
 
 std::string get_env_str(const std::string& key, const std::string& def) {
@@ -240,15 +273,25 @@ std::optional<std::string> read_file_text(const std::string& path) {
     return ss.str();
 }
 
+// DARA-08: Create files with strict 0600 permissions regardless of ambient umask
 bool write_file_text(const std::string& path, const std::string& content) {
     auto slash = path.find_last_of('/');
     if (slash != std::string::npos) {
         ensure_dir(path.substr(0, slash));
     }
-    std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out << content;
-    return out.good();
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    (void)fchmod(fd, 0600);
+    size_t total = 0;
+    while (total < content.size()) {
+        ssize_t n = write(fd, content.data() + total, content.size() - total);
+        if (n <= 0) {
+            close(fd);
+            return false;
+        }
+        total += static_cast<size_t>(n);
+    }
+    return close(fd) == 0;
 }
 
 std::vector<std::string> list_dir_entries(const std::string& path) {
@@ -369,7 +412,8 @@ ExecResult exec_capture(
     const std::vector<std::string>& argv,
     int timeout_ms,
     const std::string& stdin_data,
-    const std::optional<std::vector<std::string>>& env_override
+    const std::optional<std::vector<std::string>>& env_override,
+    bool forbid_file_writes
 ) {
     ExecResult res;
     if (argv.empty()) return res;
@@ -392,6 +436,11 @@ ExecResult exec_capture(
 
     if (pid == 0) {
         setpgid(0, 0);
+        if (forbid_file_writes) {
+            // DARA-04: Kernel-enforced zero file-write limit for untrusted prompt segment modules
+            struct rlimit rl {0, 0};
+            (void)setrlimit(RLIMIT_FSIZE, &rl);
+        }
         dup2(in_pipe[0], STDIN_FILENO);
         dup2(out_pipe[1], STDOUT_FILENO);
         dup2(err_pipe[1], STDERR_FILENO);
