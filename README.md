@@ -91,6 +91,7 @@ make bench    # Benchmark cold prompt render latency
 ---
 
 ## Documentation
+- [Security Architecture & Hardening (`DARA-01` – `DARA-14`)](docs/SECURITY.md)
 - [Module & Theme SDK Guide](docs/MODULE_SDK.md)
 - [AI Agent Protocol & JSON Schemas](docs/AGENT_PROTOCOL.md)
 - [MIT License](LICENSE)
