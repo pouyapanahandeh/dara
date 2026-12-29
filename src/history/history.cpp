@@ -3,22 +3,54 @@
 
 #include <sqlite3.h>
 #include <sstream>
+#include <sys/stat.h>
 
 namespace dara {
+
+namespace {
+
+// DARA-12: Escape SQLite LIKE wildcards (%, _, \) so user input is matched literally
+std::string escape_sql_like(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+        if (c == '\\' || c == '%' || c == '_') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out;
+}
+
+void tighten_db_permissions(const std::string& db_path) {
+    (void)chmod(db_path.c_str(), 0600);
+    std::string wal = db_path + "-wal";
+    std::string shm = db_path + "-shm";
+    if (file_exists(wal)) (void)chmod(wal.c_str(), 0600);
+    if (file_exists(shm)) (void)chmod(shm.c_str(), 0600);
+}
+
+} // namespace
 
 HistoryStore::HistoryStore(const std::string& db_path) {
     path_ = db_path.empty() ? (data_dir() + "/history.db") : expand_home(db_path);
     auto slash = path_.find_last_of('/');
-    if (slash != std::string::npos) ensure_dir(path_.substr(0, slash));
+    if (slash != std::string::npos) {
+        std::string parent = path_.substr(0, slash);
+        ensure_dir(parent);
+        (void)chmod(parent.c_str(), 0700);
+    }
 
+    // DARA-08: Enforce 0077 umask around SQLite file & WAL creation so files are strictly 0600
+    mode_t prev_umask = umask(0077);
     sqlite3* raw = nullptr;
     if (sqlite3_open(path_.c_str(), &raw) == SQLITE_OK) {
         db_ = raw;
         sqlite3_busy_timeout(raw, 250);
         init_schema();
+        tighten_db_permissions(path_);
     } else if (raw) {
         sqlite3_close(raw);
     }
+    umask(prev_umask);
 }
 
 HistoryStore::~HistoryStore() {
@@ -80,6 +112,13 @@ int64_t HistoryStore::record(const CommandBlock& block) {
         row_id = sqlite3_last_insert_rowid(db);
     }
     sqlite3_finalize(stmt);
+    tighten_db_permissions(path_);
+
+    // DARA-12: Bounded retention (keep latest 10,000 blocks via fast PK range delete)
+    if (row_id > 10000 && (row_id % 100 == 0)) {
+        const char* prune_sql = "DELETE FROM blocks WHERE id <= (SELECT MAX(id) - 10000 FROM blocks);";
+        sqlite3_exec(db, prune_sql, nullptr, nullptr, nullptr);
+    }
     return row_id;
 }
 
@@ -92,7 +131,7 @@ std::vector<CommandBlock> HistoryStore::recent(int limit, const std::string& sea
         ? "SELECT id, ts, cwd, command, exit_code, duration_ms, git_branch, mode, output_preview, redacted_count "
           "FROM blocks ORDER BY id DESC LIMIT ?;"
         : "SELECT id, ts, cwd, command, exit_code, duration_ms, git_branch, mode, output_preview, redacted_count "
-          "FROM blocks WHERE command LIKE ? OR output_preview LIKE ? ORDER BY id DESC LIMIT ?;";
+          "FROM blocks WHERE command LIKE ? ESCAPE '\\' OR output_preview LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?;";
 
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
@@ -100,7 +139,7 @@ std::vector<CommandBlock> HistoryStore::recent(int limit, const std::string& sea
     if (search.empty()) {
         sqlite3_bind_int(stmt, 1, limit);
     } else {
-        std::string pat = "%" + search + "%";
+        std::string pat = "%" + escape_sql_like(search) + "%";
         sqlite3_bind_text(stmt, 1, pat.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, pat.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(stmt, 3, limit);
@@ -132,11 +171,11 @@ std::vector<CommandBlock> HistoryStore::recent(int limit, const std::string& sea
 std::optional<std::string> HistoryStore::suggest_prefix(const std::string& prefix) const {
     if (!db_ || prefix.empty()) return std::nullopt;
     auto* db = static_cast<sqlite3*>(db_);
-    const char* sql = "SELECT command FROM blocks WHERE command LIKE ? AND command != ? ORDER BY id DESC LIMIT 1;";
+    const char* sql = "SELECT command FROM blocks WHERE command LIKE ? ESCAPE '\\' AND command != ? ORDER BY id DESC LIMIT 1;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return std::nullopt;
 
-    std::string pat = prefix + "%";
+    std::string pat = escape_sql_like(prefix) + "%";
     sqlite3_bind_text(stmt, 1, pat.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, prefix.c_str(), -1, SQLITE_TRANSIENT);
 

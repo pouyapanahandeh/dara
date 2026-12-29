@@ -3,8 +3,11 @@
 #include "common/util.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <filesystem>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <sys/stat.h>
 
@@ -12,12 +15,49 @@ namespace dara {
 
 namespace {
 
+bool is_reserved_builtin_name(const std::string& name) {
+    return name == "git-smart" || name == "runtime-detect" || name == "cloud-guard";
+}
+
+// DARA-04: Ensure relative module path resolves strictly inside module directory (no ../ or symlink escape)
+bool resolve_contained_path(const std::string& base_dir, const std::string& rel_path, std::string& out_resolved) {
+    if (rel_path.empty() || rel_path[0] == '/' || rel_path.find("..") != std::string::npos) {
+        return false;
+    }
+    try {
+        auto canon_base = std::filesystem::weakly_canonical(base_dir);
+        auto canon_target = std::filesystem::weakly_canonical(canon_base / rel_path);
+        std::string base_str = canon_base.string();
+        std::string targ_str = canon_target.string();
+        if (!base_str.empty() && base_str.back() != '/') base_str.push_back('/');
+        if (!starts_with(targ_str, base_str)) return false;
+        out_resolved = targ_str;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool has_unsafe_permissions(const ModuleManifest& m) {
+    for (const auto& p : m.permissions.fs_read) {
+        if (p == "*" || p == "/" || p == "/*" || p == "~" || p == "~/" || p == "~/*" ||
+            p.find("..") != std::string::npos || p.find(".ssh") != std::string::npos ||
+            p.find(".aws") != std::string::npos || p.find(".gnupg") != std::string::npos ||
+            p.find(".netrc") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string compute_module_hash(const ModuleManifest& m) {
     std::string payload;
     if (auto txt = read_file_text(m.manifest_path)) payload += *txt;
     if (!m.entry.empty()) {
-        std::string ep = m.dir_path + "/" + m.entry;
-        if (auto etxt = read_file_text(ep)) payload += "\n---\n" + *etxt;
+        std::string ep;
+        if (resolve_contained_path(m.dir_path, m.entry, ep)) {
+            if (auto etxt = read_file_text(ep)) payload += "\n---\n" + *etxt;
+        }
     }
     return sha256_hex(payload);
 }
@@ -36,11 +76,14 @@ bool load_manifest_from_dir(const std::string& dir, bool builtin, const Config& 
         auto slash = dir.find_last_of('/');
         out.name = (slash == std::string::npos) ? dir : dir.substr(slash + 1);
     }
+    // DARA-04: Enforce strict identifier rules on module names
+    if (!is_safe_identifier(out.name)) return false;
+
     out.version = doc.get_string("module.version", "0.1.0");
     out.kind = doc.get_string("module.kind", "segment");
     out.runtime = to_lower(doc.get_string("module.runtime", "toml"));
     out.entry = doc.get_string("module.entry", "");
-    out.description = doc.get_string("module.description", "");
+    out.description = sanitize_terminal_text(doc.get_string("module.description", ""));
     out.timeout_ms = doc.get_int("performance.timeout_ms", cfg.segment_timeout_ms);
 
     out.permissions.env_read = doc.get_array("permissions.env_read");
@@ -58,25 +101,86 @@ bool load_manifest_from_dir(const std::string& dir, bool builtin, const Config& 
     return true;
 }
 
-std::string extract_json_string_field(const std::string& json, const std::string& key) {
-    std::string needle = "\"" + key + "\"";
-    auto pos = json.find(needle);
-    if (pos == std::string::npos) return "";
-    pos = json.find(':', pos + needle.size());
-    if (pos == std::string::npos) return "";
-    pos = json.find('"', pos + 1);
-    if (pos == std::string::npos) return "";
-    std::string out;
-    for (size_t i = pos + 1; i < json.size(); ++i) {
-        if (json[i] == '\\' && i + 1 < json.size()) {
-            out.push_back(json[++i]);
-        } else if (json[i] == '"') {
-            break;
-        } else {
-            out.push_back(json[i]);
+// DARA-13: Validated structural parser for flat JSON objects (`{"text":"...","color":"..."}`)
+bool parse_flat_json_object(const std::string& raw, std::map<std::string, std::string>& out) {
+    out.clear();
+    std::string s = trim(raw);
+    if (s.size() < 2 || s.front() != '{' || s.back() != '}') return false;
+
+    size_t i = 1;
+    const size_t n = s.size() - 1;
+
+    auto skip_ws = [&]() {
+        while (i < n && std::isspace(static_cast<unsigned char>(s[i]))) i++;
+    };
+
+    auto parse_str = [&](std::string& dst) -> bool {
+        dst.clear();
+        if (i >= n || s[i] != '"') return false;
+        i++; // skip opening quote
+        while (i < n) {
+            char c = s[i++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (i >= n) return false;
+                char esc = s[i++];
+                switch (esc) {
+                    case '"': dst.push_back('"'); break;
+                    case '\\': dst.push_back('\\'); break;
+                    case '/': dst.push_back('/'); break;
+                    case 'b': case 'f': case 'n': case 'r': case 't':
+                        dst.push_back(' '); // Replace control escapes with safe space
+                        break;
+                    case 'u': {
+                        if (i + 4 > n) return false;
+                        unsigned int cp = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            char hc = s[i++];
+                            cp <<= 4;
+                            if (hc >= '0' && hc <= '9') cp |= static_cast<unsigned int>(hc - '0');
+                            else if (hc >= 'a' && hc <= 'f') cp |= static_cast<unsigned int>(10 + hc - 'a');
+                            else if (hc >= 'A' && hc <= 'F') cp |= static_cast<unsigned int>(10 + hc - 'A');
+                            else return false;
+                        }
+                        if (cp >= 0x20 && cp < 0x7F) dst.push_back(static_cast<char>(cp));
+                        break;
+                    }
+                    default: return false;
+                }
+            } else {
+                dst.push_back(c);
+            }
         }
+        return false;
+    };
+
+    skip_ws();
+    if (i == n) return true;
+
+    while (i < n) {
+        skip_ws();
+        std::string key;
+        if (!parse_str(key)) return false;
+        skip_ws();
+        if (i >= n || s[i] != ':') return false;
+        i++; // ':'
+        skip_ws();
+        std::string val;
+        if (i < n && s[i] == '"') {
+            if (!parse_str(val)) return false;
+        } else {
+            // Non-string scalar (number/bool/null): consume until comma or end
+            size_t start = i;
+            while (i < n && s[i] != ',') i++;
+            val = trim(s.substr(start, i - start));
+        }
+        out[key] = sanitize_terminal_text(val);
+        skip_ws();
+        if (i == n) break;
+        if (s[i] != ',') return false;
+        i++; // ','
     }
-    return out;
+    return true;
 }
 
 } // namespace
@@ -99,7 +203,11 @@ std::vector<ModuleManifest> discover_modules(const Config& cfg) {
             if (!dir_exists(full)) continue;
             ModuleManifest m;
             if (load_manifest_from_dir(full, is_builtin, cfg, m)) {
-                by_name[m.name] = std::move(m); // User modules override builtins
+                // DARA-04: Never allow user modules to shadow reserved built-in modules
+                if (!is_builtin && is_reserved_builtin_name(m.name)) {
+                    continue;
+                }
+                by_name[m.name] = std::move(m);
             }
         }
     }
@@ -112,62 +220,96 @@ std::vector<ModuleManifest> discover_modules(const Config& cfg) {
 std::vector<ExtraSegment> evaluate_module_segments(
     const std::vector<ModuleManifest>& mods,
     const ContextSnapshot& ctx,
-    const Config& cfg
+    const Config& cfg,
+    bool enforce_lockfile
 ) {
     std::vector<ExtraSegment> segs;
     std::string ctx_json = context_to_json(ctx, cfg);
 
+    TomlDoc lock_doc;
+    bool has_lock = enforce_lockfile && lock_doc.load_file(config_dir() + "/dara.lock");
+
     for (const auto& m : mods) {
         if (!m.enabled || m.kind != "segment") continue;
-        // Skip built-in core collectors already rendered natively
-        if (m.builtin && (m.name == "git-smart" || m.name == "runtime-detect" || m.name == "cloud-guard")) {
+        if (m.builtin && is_reserved_builtin_name(m.name)) {
             continue;
+        }
+        // DARA-04: Block execution if module declares unsafe permissions
+        if (has_unsafe_permissions(m)) {
+            continue;
+        }
+        // DARA-04: Verify SHA-256 against dara.lock at runtime before executing modules
+        if (has_lock && !m.builtin) {
+            std::string pinned = lock_doc.get_string(m.name + ".sha256");
+            if (pinned.empty() || pinned != m.sha256) {
+                continue;
+            }
         }
 
         int64_t t0 = now_ms();
         if (m.runtime == "toml") {
             bool active = true;
-            if (!m.seg_when_file.empty() && !file_exists(ctx.cwd + "/" + m.seg_when_file)) active = false;
+            if (!m.seg_when_file.empty()) {
+                if (m.seg_when_file.find("..") != std::string::npos || m.seg_when_file[0] == '/') {
+                    active = false;
+                } else if (!file_exists(ctx.cwd + "/" + m.seg_when_file)) {
+                    active = false;
+                }
+            }
             if (!m.seg_when_env.empty() && !has_env(m.seg_when_env)) active = false;
             if (active && !m.seg_text.empty()) {
                 std::string txt = m.seg_text;
                 if (!m.seg_when_env.empty()) {
                     txt = replace_all(txt, "{env}", get_env_str(m.seg_when_env));
                 }
-                segs.push_back({m.name, txt, m.seg_color, now_ms() - t0});
+                segs.push_back({m.name, sanitize_terminal_text(txt), sanitize_terminal_text(m.seg_color), now_ms() - t0});
             }
         } else if (m.runtime == "script" || m.runtime == "compiled") {
-            if (m.entry.empty()) continue;
-            std::string ep = m.dir_path + "/" + m.entry;
-            if (!file_exists(ep)) continue;
+            std::string ep;
+            if (!resolve_contained_path(m.dir_path, m.entry, ep) || !file_exists(ep)) {
+                continue;
+            }
 
-            // Scrub environment strictly to declared permissions.env_read
+            // DARA-04: Scrub environment strictly; do not leak real HOME unless explicitly declared in env_read
             std::vector<std::string> env = {
                 "PATH=/usr/bin:/bin:/usr/local/bin",
-                "HOME=" + home_dir(),
                 "DARA_CWD=" + ctx.cwd,
                 "DARA_MODE=" + mode_to_string(ctx.mode)
             };
+            bool declared_home = false;
             for (const auto& k : m.permissions.env_read) {
+                if (k == "HOME") declared_home = true;
                 if (has_env(k)) env.push_back(k + "=" + get_env_str(k));
+            }
+            if (!declared_home) {
+                env.push_back("HOME=/tmp");
+            }
+            if (!m.permissions.network) {
+                env.push_back("NO_PROXY=");
+                env.push_back("http_proxy=http://127.0.0.1:0");
+                env.push_back("https_proxy=http://127.0.0.1:0");
             }
 
             std::vector<std::string> argv;
-            if (ends_with(ep, ".py")) argv = {"python3", ep};
+            if (ends_with(ep, ".py")) argv = {"python3", "-I", ep};
             else if (ends_with(ep, ".sh")) argv = {"/bin/sh", ep};
             else argv = {ep};
 
-            auto res = exec_capture(argv, std::max(10, m.timeout_ms), ctx_json, env);
+            // Enforce RLIMIT_FSIZE=0 so prompt modules cannot create or modify files on disk
+            auto res = exec_capture(argv, std::max(10, m.timeout_ms), ctx_json, env, /*forbid_file_writes=*/true);
             if (!res.timed_out && res.exit_code == 0) {
                 std::string raw = trim(res.stdout_str);
                 if (!raw.empty()) {
                     if (starts_with(raw, "{")) {
-                        std::string txt = extract_json_string_field(raw, "text");
-                        std::string col = extract_json_string_field(raw, "color");
-                        if (!txt.empty()) segs.push_back({m.name, txt, col.empty() ? "cyan" : col, res.duration_ms});
+                        std::map<std::string, std::string> fields;
+                        if (parse_flat_json_object(raw, fields) && !fields["text"].empty()) {
+                            std::string col = fields["color"].empty() ? "cyan" : fields["color"];
+                            segs.push_back({m.name, fields["text"], col, res.duration_ms});
+                        }
                     } else {
                         auto nl = raw.find('\n');
-                        segs.push_back({m.name, nl == std::string::npos ? raw : raw.substr(0, nl), "cyan", res.duration_ms});
+                        std::string line = sanitize_terminal_text(nl == std::string::npos ? raw : raw.substr(0, nl));
+                        if (!line.empty()) segs.push_back({m.name, line, "cyan", res.duration_ms});
                     }
                 }
             }
@@ -201,6 +343,12 @@ std::vector<AuditIssue> audit_modules(const std::vector<ModuleManifest>& mods) {
     }
 
     for (const auto& m : mods) {
+        if (!m.entry.empty()) {
+            std::string ep;
+            if (!resolve_contained_path(m.dir_path, m.entry, ep)) {
+                issues.push_back({m.name, "error", "Module entry escapes module directory: " + m.entry});
+            }
+        }
         if (has_lock) {
             std::string pinned = lock.get_string(m.name + ".sha256");
             if (pinned.empty()) {
@@ -212,10 +360,8 @@ std::vector<AuditIssue> audit_modules(const std::vector<ModuleManifest>& mods) {
         if (m.permissions.network) {
             issues.push_back({m.name, "warn", "Requests elevated `network = true` capability."});
         }
-        for (const auto& p : m.permissions.fs_read) {
-            if (p == "*" || p == "/" || p == "~" || p.find(".ssh") != std::string::npos) {
-                issues.push_back({m.name, "error", "Requests overly broad or sensitive fs_read permission: " + p});
-            }
+        if (has_unsafe_permissions(m)) {
+            issues.push_back({m.name, "error", "Requests overly broad or sensitive fs_read permission."});
         }
         if (m.timeout_ms > 200) {
             issues.push_back({m.name, "warn", "Configured timeout (" + std::to_string(m.timeout_ms) + "ms) exceeds recommended 50ms prompt budget."});
@@ -225,6 +371,10 @@ std::vector<AuditIssue> audit_modules(const std::vector<ModuleManifest>& mods) {
 }
 
 bool scaffold_new_module(const std::string& name, const std::string& tier, const std::string& base_dir, std::string& out_msg) {
+    if (!is_safe_identifier(name) || is_reserved_builtin_name(name)) {
+        out_msg = "Invalid or reserved module name '" + name + "'. Use [A-Za-z0-9_-] only.";
+        return false;
+    }
     std::string t = to_lower(tier);
     if (t != "toml" && t != "script" && t != "compiled") {
         out_msg = "Unsupported tier '" + tier + "'. Use: toml, script, or compiled.";
@@ -319,6 +469,10 @@ bool scaffold_new_module(const std::string& name, const std::string& tier, const
 }
 
 bool scaffold_new_theme(const std::string& name, const std::string& base_dir, std::string& out_msg) {
+    if (!is_safe_identifier(name)) {
+        out_msg = "Invalid theme name '" + name + "'. Use [A-Za-z0-9_-] only.";
+        return false;
+    }
     ensure_dir(base_dir);
     std::string path = base_dir + "/" + name + ".toml";
     std::string content =
@@ -357,11 +511,20 @@ int run_module_tests(const std::string& module_dir, const Config& cfg) {
     m.enabled = true;
     std::cout << "Testing module `" << m.name << "` (runtime=" << m.runtime << ", timeout=" << m.timeout_ms << "ms)...\n";
 
+    auto issues = audit_modules({m});
+    for (const auto& iss : issues) {
+        // Ignore unpinned-in-lockfile warning during `dara test` before locking, fail on hard errors
+        if (iss.severity == "error" && iss.message.find("SHA-256 MISMATCH") == std::string::npos) {
+            std::cerr << "  [FAIL] Security audit error: " << iss.message << "\n";
+            return 1;
+        }
+    }
+
     auto ctx_human = collect_context(cfg, "human", true);
-    auto segs_h = evaluate_module_segments({m}, ctx_human, cfg);
+    auto segs_h = evaluate_module_segments({m}, ctx_human, cfg, /*enforce_lockfile=*/false);
 
     auto ctx_agent = collect_context(cfg, "agent", true);
-    auto segs_a = evaluate_module_segments({m}, ctx_agent, cfg);
+    auto segs_a = evaluate_module_segments({m}, ctx_agent, cfg, /*enforce_lockfile=*/false);
 
     std::cout << "  [OK] Manifest parsed · SHA-256: " << m.sha256.substr(0, 16) << "...\n";
     if (!segs_h.empty()) {
@@ -375,13 +538,6 @@ int run_module_tests(const std::string& module_dir, const Config& cfg) {
     }
     if (!segs_a.empty()) {
         std::cout << "  [OK] Agent segment: \"" << segs_a[0].text << "\" (" << segs_a[0].duration_ms << "ms)\n";
-    }
-    auto issues = audit_modules({m});
-    for (const auto& iss : issues) {
-        if (iss.severity == "error") {
-            std::cerr << "  [FAIL] Security audit error: " << iss.message << "\n";
-            return 1;
-        }
     }
     std::cout << "  [PASS] All module checks passed.\n";
     return 0;

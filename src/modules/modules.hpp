@@ -47,7 +47,12 @@ struct AuditIssue {
 };
 
 std::vector<ModuleManifest> discover_modules(const Config& cfg);
-std::vector<ExtraSegment> evaluate_module_segments(const std::vector<ModuleManifest>& mods, const ContextSnapshot& ctx, const Config& cfg);
+std::vector<ExtraSegment> evaluate_module_segments(
+    const std::vector<ModuleManifest>& mods,
+    const ContextSnapshot& ctx,
+    const Config& cfg,
+    bool enforce_lockfile = true
+);
 
 bool sync_lockfile(const std::vector<ModuleManifest>& mods, std::string& out_path);
 std::vector<AuditIssue> audit_modules(const std::vector<ModuleManifest>& mods);
