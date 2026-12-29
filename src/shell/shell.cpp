@@ -33,9 +33,19 @@ namespace {
 volatile sig_atomic_t g_child_pid = 0;
 
 void handle_sigint(int) {
-    if (g_child_pid > 0) {
-        kill(-g_child_pid, SIGINT);
+    pid_t pid = static_cast<pid_t>(g_child_pid);
+    if (pid > 0) {
+        kill(-pid, SIGINT);
     }
+}
+
+bool is_protected_agent_env_key(const std::string& key) {
+    std::string u = to_lower(trim(key));
+    return starts_with(u, "antigravity") || starts_with(u, "claude") ||
+           starts_with(u, "cursor") || starts_with(u, "codex") ||
+           starts_with(u, "windsurf") || starts_with(u, "dara_") ||
+           u == "aider" || u == "openhands" || u == "agent_mode" ||
+           u == "ai_agent" || u == "ci" || u == "github_actions";
 }
 
 class RawTerminalGuard {
@@ -362,12 +372,19 @@ PtyExecResult execute_in_pty_or_subshell(const std::string& command) {
     }
 
     close(master_fd);
+
+    // DARA-11: Mask SIGINT while clearing g_child_pid and reaping child to eliminate PID-recycling race
+    sigset_t block_set, prev_set;
+    sigemptyset(&block_set);
+    sigaddset(&block_set, SIGINT);
+    sigprocmask(SIG_BLOCK, &block_set, &prev_set);
+    g_child_pid = 0;
     int st = 0;
     if (waitpid(pid, &st, 0) == pid) {
         if (WIFEXITED(st)) res.exit_code = WEXITSTATUS(st);
         else if (WIFSIGNALED(st)) res.exit_code = 128 + WTERMSIG(st);
     }
-    g_child_pid = 0;
+    sigprocmask(SIG_SETMASK, &prev_set, nullptr);
     res.duration_ms = now_ms() - t0;
     res.captured_output = strip_ansi(res.captured_output);
     return res;
@@ -376,7 +393,13 @@ PtyExecResult execute_in_pty_or_subshell(const std::string& command) {
 } // namespace
 
 int run_native_shell(Config cfg, const std::string& cli_mode_override) {
-    signal(SIGINT, handle_sigint);
+    // DARA-11: Use sigaction with SA_RESTART instead of legacy signal()
+    struct sigaction sa {};
+    sa.sa_handler = handle_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &sa, nullptr);
+
     std::string mode_override = cli_mode_override;
     HistoryStore history;
     std::map<std::string, std::string> aliases = {
@@ -385,6 +408,8 @@ int run_native_shell(Config cfg, const std::string& cli_mode_override) {
     };
 
     auto init_ctx = collect_context(cfg, mode_override, true);
+    // DARA-06: Latch agent/CI mode if session begins in Agent/CI mode (or switches into it)
+    bool agent_session_latched = (init_ctx.mode == SessionMode::Agent || init_ctx.mode == SessionMode::Ci);
     if ((init_ctx.mode == SessionMode::Agent || init_ctx.mode == SessionMode::Ci) && cfg.agent_disable_pagers) {
         setenv("PAGER", "cat", 1);
         setenv("GIT_PAGER", "cat", 1);
@@ -491,6 +516,11 @@ int run_native_shell(Config cfg, const std::string& cli_mode_override) {
                 auto eq = arg.find('=');
                 if (eq != std::string::npos) {
                     std::string k = trim(arg.substr(0, eq));
+                    if (agent_session_latched && is_protected_agent_env_key(k)) {
+                        std::cerr << "[dara-guard] Agent policy blocks overriding protected variable `" << k << "`.\n";
+                        last_exit = 126; last_dur = 0;
+                        continue;
+                    }
                     std::string v = trim(arg.substr(eq + 1));
                     if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
                         v = v.substr(1, v.size() - 2);
@@ -502,7 +532,15 @@ int run_native_shell(Config cfg, const std::string& cli_mode_override) {
             continue;
         }
         if (first == "unset") {
-            if (sp != std::string::npos) unsetenv(trim(cmd.substr(sp + 1)).c_str());
+            if (sp != std::string::npos) {
+                std::string k = trim(cmd.substr(sp + 1));
+                if (agent_session_latched && is_protected_agent_env_key(k)) {
+                    std::cerr << "[dara-guard] Agent policy blocks unsetting protected variable `" << k << "`.\n";
+                    last_exit = 126; last_dur = 0;
+                    continue;
+                }
+                unsetenv(k.c_str());
+            }
             last_exit = 0; last_dur = 0;
             continue;
         }
@@ -529,7 +567,13 @@ int run_native_shell(Config cfg, const std::string& cli_mode_override) {
                 for (size_t i = 0; i < ths.size(); ++i) std::cout << (i ? ", " : "") << ths[i];
                 std::cout << "\n";
             } else {
-                cfg.theme = trim(cmd.substr(sp + 1));
+                std::string next_th = trim(cmd.substr(sp + 1));
+                if (!is_safe_identifier(next_th)) {
+                    std::cerr << "Invalid theme name `" << next_th << "`.\n";
+                    last_exit = 2; last_dur = 0;
+                    continue;
+                }
+                cfg.theme = next_th;
                 std::cout << "Switched theme to `" << cfg.theme << "`.\n";
             }
             last_exit = 0; last_dur = 0;
@@ -539,7 +583,15 @@ int run_native_shell(Config cfg, const std::string& cli_mode_override) {
             if (sp == std::string::npos) {
                 std::cout << "Current mode: " << mode_to_string(ctx.mode) << " (" << ctx.mode_reason << ")\n";
             } else {
-                mode_override = trim(cmd.substr(sp + 1));
+                std::string req = to_lower(trim(cmd.substr(sp + 1)));
+                // DARA-06: Forbid downgrading an agent-latched session to human/hybrid
+                if (agent_session_latched && (req == "human" || req == "hybrid")) {
+                    std::cerr << "[dara-guard] Agent policy blocks downgrading session mode to `" << req << "`.\n";
+                    last_exit = 126; last_dur = 0;
+                    continue;
+                }
+                mode_override = req;
+                if (req == "agent" || req == "ci") agent_session_latched = true;
                 if (mode_override == "auto") mode_override.clear();
                 std::cout << "Mode updated.\n";
             }

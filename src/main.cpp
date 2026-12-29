@@ -173,6 +173,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "run") {
         std::string mode = get_flag(args, "--mode");
+        // DARA-06: Prevent an agent-latched process from bypassing policy via `dara run --mode human`
+        if (is_agent_env_latched() && (to_lower(mode) == "human" || to_lower(mode) == "hybrid")) {
+            mode = "agent";
+        }
         bool as_json = has_flag(args, "--json");
         int timeout_ms = 30000;
         try { timeout_ms = std::stoi(get_flag(args, "--timeout-ms", "30000")); } catch (...) {}
@@ -290,6 +294,11 @@ int main(int argc, char** argv) {
         }
         if (sub == "set" && args.size() >= 3) {
             std::string target = args[2];
+            // DARA-10: Reject unsafe theme identifiers to prevent path traversal & config.toml injection
+            if (!is_safe_identifier(target)) {
+                std::cerr << "Invalid theme name `" << target << "`. Use [A-Za-z0-9_-] only.\n";
+                return 2;
+            }
             std::string path = config_dir() + "/config.toml";
             std::string txt = read_file_text(path).value_or(default_config_toml());
             // Update theme line cleanly

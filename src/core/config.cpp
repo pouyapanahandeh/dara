@@ -16,6 +16,26 @@ std::string mode_to_string(SessionMode m) {
     return "human";
 }
 
+static bool check_startup_agent_or_ci_env() {
+    static const char* VARS[] = {
+        "ANTIGRAVITY", "ANTIGRAVITY_AGENT", "CLAUDE_CODE", "CLAUDECODE",
+        "CURSOR_AGENT", "CODEX_CLI", "AIDER", "WINDSURF_AGENT",
+        "OPENHANDS", "AGENT_MODE", "AI_AGENT",
+        "CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL", "CIRCLECI"
+    };
+    for (const char* var : VARS) {
+        if (has_env(var)) return true;
+    }
+    return false;
+}
+
+// DARA-06: Snapshot parent environment at process startup so built-in `unset` cannot erase agent markers
+static const bool kStartupAgentLatched = check_startup_agent_or_ci_env();
+
+bool is_agent_env_latched() {
+    return kStartupAgentLatched;
+}
+
 static bool parse_explicit_mode(const std::string& raw, SessionMode& out) {
     std::string v = to_lower(trim(raw));
     if (v == "human") { out = SessionMode::Human; return true; }

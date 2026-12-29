@@ -14,6 +14,7 @@ enum class SessionMode {
 
 std::string mode_to_string(SessionMode m);
 SessionMode detect_mode(const std::string& config_mode, const std::string& cli_override = "", std::string* reason = nullptr);
+bool is_agent_env_latched();
 
 struct Config {
     std::string mode = "auto";              // auto | human | agent | ci | hybrid
