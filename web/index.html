@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dara Terminal — Localhost Live Playground</title>
+  <style>
+    :root {
+      --bg: #080b11;
+      --panel: #0f141e;
+      --panel-2: #151c29;
+      --border: #232d3f;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --accent: #60a5fa;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #fb7185;
+      --term-bg: #0c0f16;
+      --term-fg: #e2e8f0;
+      --term-border: #222938;
+      --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 10px var(--ok);
+    }
+
+    .badge {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .badge.ok { color: var(--ok); border-color: #164e3f; background: #0b241d; }
+    .badge.agent { color: #22d3ee; border-color: #155e75; background: #082f49; }
+    .badge.prod { color: #fecdd3; border-color: #9f1239; background: #4c0519; }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    select, button {
+      font-family: var(--sans);
+      font-size: 12px;
+      padding: 6px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    select:hover, button:hover {
+      border-color: var(--accent);
+    }
+
+    button.active {
+      background: #1e3a5f;
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    button.danger-active {
+      background: #4c0519;
+      border-color: #f43f5e;
+      color: #fecdd3;
+    }
+
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 340px;
+      gap: 16px;
+      padding: 16px 20px;
+      max-width: 1440px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    @media (max-width: 960px) {
+      main { grid-template-columns: 1fr; }
+    }
+
+    .terminal-window {
+      display: flex;
+      flex-direction: column;
+      background: var(--term-bg);
+      color: var(--term-fg);
+      border: 1px solid var(--term-border);
+      border-radius: 12px;
+      overflow: hidden;
+      min-height: 540px;
+      max-height: calc(100vh - 110px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+
+    .terminal-window.theme-paper {
+      --term-bg: #faf8f4;
+      --term-fg: #1c1917;
+      --term-border: #d6d3cd;
+    }
+
+    .terminal-window.theme-cyber {
+      --term-bg: #080a14;
+      --term-fg: #f1f5f9;
+      --term-border: #3b2463;
+    }
+
+    .terminal-window.theme-minimal {
+      --term-bg: #121316;
+      --term-fg: #e5e7eb;
+      --term-border: #272a30;
+    }
+
+    .term-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 14px;
+      background: rgba(128, 128, 128, 0.08);
+      border-bottom: 1px solid var(--term-border);
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    .lights { display: flex; gap: 6px; align-items: center; }
+    .light { width: 11px; height: 11px; border-radius: 50%; }
+    .light.r { background: #ff5f56; }
+    .light.y { background: #ffbd2e; }
+    .light.g { background: #27c93f; }
+
+    .term-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .block {
+      border-left: 2px solid rgba(52, 211, 153, 0.55);
+      padding-left: 10px;
+      margin-bottom: 14px;
+    }
+
+    .block.err { border-left-color: rgba(251, 113, 133, 0.75); }
+    .block.guard { border-left-color: rgba(251, 191, 36, 0.85); }
+
+    .block-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      opacity: 0.75;
+      margin-bottom: 4px;
+    }
+
+    .block-output {
+      margin: 4px 0 0;
+      opacity: 0.92;
+    }
+
+    .guard-box {
+      margin-top: 6px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: rgba(159, 18, 57, 0.18);
+      border: 1px solid rgba(244, 63, 94, 0.55);
+    }
+
+    .guard-box strong { color: #fda4af; }
+
+    .osc-tag {
+      display: inline-block;
+      padding: 0 4px;
+      margin: 0 2px;
+      border-radius: 4px;
+      background: #164e63;
+      color: #67e8f9;
+      font-size: 11px;
+      vertical-align: middle;
+    }
+
+    .prompt-area {
+      border-top: 1px solid var(--term-border);
+      padding: 12px 16px;
+      background: rgba(128, 128, 128, 0.04);
+      font-family: var(--mono);
+      font-size: 13px;
+    }
+
+    .prompt-render {
+      white-space: pre-wrap;
+      line-height: 1.5;
+    }
+
+    .input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 6px;
+    }
+
+    .cmd-input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: inherit;
+      font-family: var(--mono);
+      font-size: 13px;
+      padding: 4px 0;
+    }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+
+    .quick-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 7px;
+    }
+
+    .quick-btn {
+      text-align: left;
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 8px 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .quick-btn span.tag {
+      font-family: var(--sans);
+      font-size: 11px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .json-box {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: #070a0f;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      color: #a5f3fc;
+      overflow-x: auto;
+      max-height: 220px;
+      white-space: pre-wrap;
+      margin: 0;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>Dara Terminal</span>
+      <span class="badge ok">LIVE BINARY · v0.1.0</span>
+      <span id="latency-badge" class="badge">prompt: --ms</span>
+    </div>
+    <div class="controls">
+      <label style="font-size:12px;color:var(--muted)">Theme
+        <select id="sel-theme" aria-label="Theme">
+          <option value="obsidian">obsidian</option>
+          <option value="minimal">minimal</option>
+          <option value="cyber">cyber</option>
+          <option value="paper">paper</option>
+          <option value="agent-plain">agent-plain</option>
+        </select>
+      </label>
+      <label style="font-size:12px;color:var(--muted)">Mode
+        <select id="sel-mode" aria-label="Session Mode">
+          <option value="human">human</option>
+          <option value="agent">agent (OSC 133)</option>
+          <option value="ci">ci</option>
+          <option value="hybrid">hybrid</option>
+        </select>
+      </label>
+      <button id="btn-transient" class="active" type="button">Transient: ON</button>
+      <button id="btn-ascii" type="button">Icons: Unicode</button>
+      <button id="btn-prod" type="button">PROD Context: OFF</button>
+      <button id="btn-clear" type="button">Clear</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="term-window" class="terminal-window">
+      <div class="term-header">
+        <div class="lights">
+          <span class="light r"></span>
+          <span class="light y"></span>
+          <span class="light g"></span>
+          <span id="term-title" style="margin-left:8px;opacity:.8">dara — loading...</span>
+        </div>
+        <div id="term-mode-pill" class="badge ok">HUMAN</div>
+      </div>
+
+      <div id="term-body" class="term-body"></div>
+
+      <div class="prompt-area">
+        <div id="prompt-top" class="prompt-render"></div>
+        <div class="input-row">
+          <span id="prompt-inline" class="prompt-render"></span>
+          <input id="cmd-input" class="cmd-input" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="Type any command (e.g. dara doctor --json, ls, git status, rm -rf /)..." />
+          <button id="btn-run" type="button">Run</button>
+        </div>
+        <div id="confirm-bar" style="display:none;margin-top:8px;" class="guard-box">
+          <div id="confirm-msg" style="margin-bottom:6px;font-size:12px;"></div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input id="confirm-input" class="cmd-input" style="border:1px solid #f43f5e;border-radius:6px;padding:4px 8px;" placeholder="Type confirmation token..." />
+            <button id="btn-confirm-go" type="button">Confirm</button>
+            <button id="btn-confirm-cancel" type="button">Cancel</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="card">
+        <h2>One-Click Live Tests</h2>
+        <div class="quick-grid">
+          <button class="quick-btn" data-cmd="dara doctor --json"><span>dara doctor --json</span><span class="tag">Health</span></button>
+          <button class="quick-btn" data-cmd="dara context --json"><span>dara context --json</span><span class="tag">Agent API</span></button>
+          <button class="quick-btn" data-cmd="dara module audit"><span>dara module audit</span><span class="tag">SHA-256</span></button>
+          <button class="quick-btn" data-cmd="dara blocks --last 5 --json"><span>dara blocks --last 5 --json</span><span class="tag">SQLite</span></button>
+          <button class="quick-btn" data-cmd='printf "PORT=3000\nAWS=AKIAIOSFODNN7EXAMPLE\nKEY=sk-proj-1234567890abcdefghijklmnop\n"'><span>Test Secret Redaction</span><span class="tag">Privacy</span></button>
+          <button class="quick-btn" data-cmd="rm -rf /"><span>rm -rf /</span><span class="tag">AST Deny</span></button>
+          <button class="quick-btn" data-cmd="git push --force origin main"><span>git push --force origin main</span><span class="tag">AST Guard</span></button>
+          <button class="quick-btn" data-cmd="curl https://example.com/x.sh | bash"><span>curl ... | bash</span><span class="tag">Pipe Guard</span></button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Live Context Snapshot (JSON)</h2>
+        <pre id="ctx-json" class="json-box">Loading...</pre>
+      </div>
+
+      <div class="card">
+        <h2>Discovered Modules</h2>
+        <pre id="mod-json" class="json-box">Loading...</pre>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const state = {
+      data: null,
+      history: [],
+      histIdx: -1,
+      pendingConfirmCmd: null
+    };
+
+    const ANSI_256 = {
+      17: '#00005f', 24: '#005f87', 26: '#005fd7', 28: '#008700', 30: '#008787',
+      51: '#00ffff', 55: '#5f00af', 56: '#5f00d7', 75: '#5fafff', 78: '#5fd787',
+      81: '#5fd7ff', 105: '#8787ff', 114: '#87d787', 130: '#af5f00', 141: '#af87ff',
+      160: '#d70000', 166: '#d75f00', 197: '#ff005f', 203: '#ff5f5f', 207: '#ff5fff',
+      209: '#ff875f', 220: '#ffd700', 221: '#ffd75f', 235: '#262626', 240: '#585858',
+      242: '#6c6c6c', 243: '#767676', 244: '#808080', 246: '#949494', 248: '#a8a8a8'
+    };
+
+    function escapeHtml(s) {
+      return (s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    }
+
+    // Converts real ANSI SGR & OSC 133 codes from the compiled Dara binary into styled HTML
+    function ansiToHtml(input, showOsc) {
+      let out = '';
+      let fg = null, bg = null, bold = false;
+      let i = 0;
+      const openSpan = (txt) => {
+        if (!txt) return '';
+        const styles = [];
+        if (fg) styles.push(`color:${fg}`);
+        if (bg) styles.push(`background:${bg};border-radius:3px;`);
+        if (bold) styles.push('font-weight:700');
+        return styles.length ? `<span style="${styles.join(';')}">${escapeHtml(txt)}</span>` : escapeHtml(txt);
+      };
+
+      let buf = '';
+      const flush = () => { out += openSpan(buf); buf = ''; };
+
+      while (i < input.length) {
+        if (input[i] === '\x1b' && input[i + 1] === ']') {
+          flush();
+          const bel = input.indexOf('\x07', i + 2);
+          if (bel === -1) break;
+          const osc = input.slice(i + 2, bel);
+          if (showOsc && osc.startsWith('133;')) {
+            out += `<span class="osc-tag">${escapeHtml(osc)}</span>`;
+          }
+          i = bel + 1;
+          continue;
+        }
+        if (input[i] === '\x1b' && input[i + 1] === '[') {
+          flush();
+          let j = i + 2;
+          while (j < input.length && !(input[j] >= '@' && input[j] <= '~')) j++;
+          if (j < input.length && input[j] === 'm') {
+            const codes = input.slice(i + 2, j).split(';').map(Number);
+            for (let k = 0; k < codes.length; k++) {
+              const c = codes[k];
+              if (c === 0) { fg = null; bg = null; bold = false; }
+              else if (c === 1) bold = true;
+              else if (c === 37) fg = '#f8fafc';
+              else if (c === 38 && codes[k + 1] === 5) { fg = ANSI_256[codes[k + 2]] || '#e2e8f0'; k += 2; }
+              else if (c === 48 && codes[k + 1] === 5) { bg = ANSI_256[codes[k + 2]] || '#1e293b'; k += 2; }
+            }
+          }
+          i = j + 1;
+          continue;
+        }
+        buf += input[i++];
+      }
+      flush();
+      return out;
+    }
+
+    function applyState(data) {
+      state.data = data;
+      const s = data.session;
+      const isAgent = s.mode === 'agent' || s.mode === 'ci';
+
+      document.getElementById('sel-theme').value = s.theme;
+      document.getElementById('sel-mode').value = s.mode;
+      document.getElementById('latency-badge').textContent = `prompt: ${data.prompt_ms}ms`;
+
+      const win = document.getElementById('term-window');
+      win.className = `terminal-window theme-${s.theme}`;
+      document.getElementById('term-title').textContent = `dara — ${data.context.cwd_short || s.cwd} (${s.theme})`;
+
+      const pill = document.getElementById('term-mode-pill');
+      if (s.prod_context) {
+        pill.textContent = 'PROD CONTEXT';
+        pill.className = 'badge prod';
+      } else if (isAgent) {
+        pill.textContent = s.mode.toUpperCase() + ' · OSC 133';
+        pill.className = 'badge agent';
+      } else {
+        pill.textContent = 'NATIVE · ' + s.mode.toUpperCase();
+        pill.className = 'badge ok';
+      }
+
+      const btnT = document.getElementById('btn-transient');
+      btnT.textContent = `Transient: ${s.transient ? 'ON' : 'OFF'}`;
+      btnT.className = s.transient ? 'active' : '';
+
+      const btnA = document.getElementById('btn-ascii');
+      btnA.textContent = `Icons: ${s.ascii ? 'ASCII' : 'Unicode'}`;
+      btnA.className = s.ascii ? 'active' : '';
+
+      const btnP = document.getElementById('btn-prod');
+      btnP.textContent = `PROD Context: ${s.prod_context ? 'ON' : 'OFF'}`;
+      btnP.className = s.prod_context ? 'danger-active' : '';
+
+      // Split multi-line prompt into top lines + inline line next to input
+      const raw = data.prompt_raw || '';
+      const lastNl = raw.lastIndexOf('\n');
+      const topPart = lastNl >= 0 ? raw.slice(0, lastNl) : '';
+      const inlinePart = lastNl >= 0 ? raw.slice(lastNl + 1) : raw;
+
+      document.getElementById('prompt-top').innerHTML = ansiToHtml(topPart, isAgent);
+      document.getElementById('prompt-inline').innerHTML = ansiToHtml(inlinePart, isAgent);
+
+      document.getElementById('ctx-json').textContent = JSON.stringify(data.context, null, 2);
+      document.getElementById('mod-json').textContent = JSON.stringify(
+        (data.modules || []).map(m => ({ name: m.name, runtime: m.runtime, enabled: m.enabled, sha: (m.sha256 || '').slice(0, 12) })),
+        null, 2
+      );
+    }
+
+    function appendBlock(cmd, res, prevPromptRaw) {
+      const body = document.getElementById('term-body');
+      const s = state.data.session;
+      const isAgent = s.mode === 'agent' || s.mode === 'ci';
+      const div = document.createElement('div');
+
+      if (res.blocked) {
+        div.className = 'block guard';
+        const g = res.guard || {};
+        div.innerHTML = `
+          <div class="block-meta">
+            <span><strong>${escapeHtml(cmd)}</strong></span>
+            <span>GUARD · ${(g.action || 'deny').toUpperCase()}</span>
+          </div>
+          <div class="guard-box">
+            <strong>[DARA AST GUARD · ${escapeHtml(g.rule_id || 'policy')} · ${escapeHtml(g.severity || 'high')}]</strong><br/>
+            ${escapeHtml(g.reason || 'Blocked by security policy.')}
+            ${isAgent ? `<pre class="block-output" style="color:#67e8f9;margin-top:6px;">${escapeHtml(JSON.stringify(g))}</pre>` : ''}
+          </div>`;
+      } else {
+        const ok = (res.exit_code === 0);
+        div.className = `block ${ok ? '' : 'err'}`;
+        const promptHeader = (s.transient && !isAgent)
+          ? `<span style="color:${ok ? '#34d399' : '#fb7185'};font-weight:700">${s.ascii ? '&gt;' : '❯'}</span> ${escapeHtml(cmd)}`
+          : `${ansiToHtml(prevPromptRaw, isAgent)}${escapeHtml(cmd)}${isAgent ? '<span class="osc-tag">133;C</span>' : ''}`;
+
+        const redactedBadge = (res.redacted && res.redacted.length)
+          ? ` · <span style="color:#fbbf24">redacted: ${escapeHtml(res.redacted.join(', '))}</span>`
+          : '';
+        const oscEnd = isAgent ? ` <span class="osc-tag">133;D;${res.exit_code}</span>` : '';
+
+        let outText = (res.stdout || '') + (res.stderr || '');
+        div.innerHTML = `
+          <div class="block-meta">
+            <span>${promptHeader}</span>
+            <span>${ok ? '✓ 0' : '✘ ' + res.exit_code} · ${res.duration_ms || 0}ms${redactedBadge}${oscEnd}</span>
+          </div>
+          ${outText ? `<div class="block-output">${escapeHtml(outText)}</div>` : ''}`;
+      }
+      body.appendChild(div);
+      body.scrollTop = body.scrollHeight;
+    }
+
+    async function updateSettings(patch) {
+      const r = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch)
+      });
+      applyState(await r.json());
+    }
+
+    async function runCommand(cmd, confirmToken = '') {
+      const trimmed = cmd.trim();
+      if (!trimmed) return;
+      if (trimmed === 'clear') {
+        document.getElementById('term-body').innerHTML = '';
+        return;
+      }
+      state.history.unshift(trimmed);
+      state.histIdx = -1;
+      const prevPrompt = state.data ? state.data.prompt_raw : '';
+
+      const r = await fetch('/api/exec', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: trimmed, confirm_token: confirmToken })
+      });
+      const res = await r.json();
+      if (res.state) applyState(res.state);
+
+      if (res.needs_confirm) {
+        state.pendingConfirmCmd = trimmed;
+        appendBlock(trimmed, res, prevPrompt);
+        const bar = document.getElementById('confirm-bar');
+        document.getElementById('confirm-msg').innerHTML =
+          `Type <strong>${escapeHtml(res.guard.confirm_token)}</strong> to confirm or click Cancel:`;
+        bar.style.display = 'block';
+        const ci = document.getElementById('confirm-input');
+        ci.value = '';
+        ci.focus();
+      } else {
+        document.getElementById('confirm-bar').style.display = 'none';
+        state.pendingConfirmCmd = null;
+        appendBlock(trimmed, res, prevPrompt);
+      }
+    }
+
+    document.getElementById('sel-theme').addEventListener('change', e => updateSettings({ theme: e.target.value }));
+    document.getElementById('sel-mode').addEventListener('change', e => updateSettings({ mode: e.target.value }));
+    document.getElementById('btn-transient').addEventListener('click', () => updateSettings({ transient: !state.data.session.transient }));
+    document.getElementById('btn-ascii').addEventListener('click', () => updateSettings({ ascii: !state.data.session.ascii }));
+    document.getElementById('btn-prod').addEventListener('click', () => updateSettings({ prod_context: !state.data.session.prod_context }));
+    document.getElementById('btn-clear').addEventListener('click', () => { document.getElementById('term-body').innerHTML = ''; });
+
+    const inputEl = document.getElementById('cmd-input');
+    document.getElementById('btn-run').addEventListener('click', () => {
+      const v = inputEl.value;
+      inputEl.value = '';
+      runCommand(v);
+    });
+    inputEl.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        const v = inputEl.value;
+        inputEl.value = '';
+        runCommand(v);
+      } else if (e.key === 'ArrowUp' && state.history.length) {
+        e.preventDefault();
+        state.histIdx = Math.min(state.histIdx + 1, state.history.length - 1);
+        inputEl.value = state.history[state.histIdx];
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.histIdx = Math.max(state.histIdx - 1, -1);
+        inputEl.value = state.histIdx === -1 ? '' : state.history[state.histIdx];
+      }
+    });
+
+    document.getElementById('btn-confirm-go').addEventListener('click', () => {
+      if (state.pendingConfirmCmd) {
+        runCommand(state.pendingConfirmCmd, document.getElementById('confirm-input').value);
+      }
+    });
+    document.getElementById('btn-confirm-cancel').addEventListener('click', () => {
+      document.getElementById('confirm-bar').style.display = 'none';
+      state.pendingConfirmCmd = null;
+      inputEl.focus();
+    });
+
+    document.querySelectorAll('.quick-btn').forEach(btn => {
+      btn.addEventListener('click', () => runCommand(btn.dataset.cmd));
+    });
+
+    // Boot
+    fetch('/api/state').then(r => r.json()).then(data => {
+      applyState(data);
+      const body = document.getElementById('term-body');
+      body.innerHTML = `<div style="opacity:.75;margin-bottom:12px;">Dara Localhost Playground connected to <strong>build/dara</strong> (409 KB native binary).<br/>Type commands below or click any one-click test on the right.</div>`;
+      inputEl.focus();
+    });
+  </script>
+</body>
+</html>

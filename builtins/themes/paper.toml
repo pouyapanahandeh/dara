@@ -1,0 +1,20 @@
+[theme]
+name = "paper"
+layout = "two-line"
+use_color = true
+
+[glyphs]
+prompt = "❯"
+prompt_ascii = ">"
+top = "╭─"
+bottom = "╰─"
+
+[colors]
+dir = "cobalt"
+git = "purple"
+dirty = "orange"
+runtime = "orange"
+cloud = "cobalt"
+ok = "forest"
+err = "red"
+muted = "gray"

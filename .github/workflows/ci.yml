@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y g++ libsqlite3-dev zsh
+
+      - name: Build Dara
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            make CXX=g++
+          else
+            make
+          fi
+
+      - name: Run full test suite
+        run: make test
+
+      - name: Benchmark cold prompt latency
+        run: make bench

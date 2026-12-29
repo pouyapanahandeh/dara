@@ -1,0 +1,8 @@
+[theme]
+name = "agent-plain"
+layout = "agent-plain"
+use_color = false
+
+[glyphs]
+prompt = "$"
+prompt_ascii = "$"

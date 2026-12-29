@@ -1,0 +1,15 @@
+[module]
+name = "git-smart"
+version = "0.1.0"
+kind = "segment"
+runtime = "toml"
+description = "Fast native Git branch, dirty state, and ahead/behind telemetry"
+
+[performance]
+timeout_ms = 40
+
+[permissions]
+fs_read = [".git/HEAD", ".git/index"]
+env_read = ["GIT_DIR"]
+exec = ["git"]
+network = false

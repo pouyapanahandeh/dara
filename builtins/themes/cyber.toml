@@ -1,0 +1,8 @@
+[theme]
+name = "cyber"
+layout = "powerline"
+use_color = true
+
+[glyphs]
+prompt = "❯"
+prompt_ascii = ">"

@@ -1,0 +1,15 @@
+[module]
+name = "cloud-guard"
+version = "0.1.0"
+kind = "segment"
+runtime = "toml"
+description = "AWS/GCP/Kubernetes context display and automatic production safety warning banner"
+
+[performance]
+timeout_ms = 15
+
+[permissions]
+fs_read = ["~/.kube/config"]
+env_read = ["AWS_PROFILE", "GOOGLE_CLOUD_PROJECT", "KUBECONFIG"]
+exec = []
+network = false

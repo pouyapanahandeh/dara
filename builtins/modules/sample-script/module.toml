@@ -1,0 +1,16 @@
+[module]
+name = "sample-script"
+version = "0.1.0"
+kind = "segment"
+runtime = "script"
+entry = "run.py"
+description = "Example Tier-2 script module using Dara's JSON stdin/stdout contract"
+
+[performance]
+timeout_ms = 80
+
+[permissions]
+env_read = ["DARA_SAMPLE_TAG"]
+fs_read = []
+exec = []
+network = false

@@ -1,0 +1,20 @@
+[theme]
+name = "obsidian"
+layout = "two-line"
+use_color = true
+
+[glyphs]
+prompt = "❯"
+prompt_ascii = ">"
+top = "╭─"
+bottom = "╰─"
+
+[colors]
+dir = "blue"
+git = "purple"
+dirty = "yellow"
+runtime = "orange"
+cloud = "cyan"
+ok = "green"
+err = "red"
+muted = "gray"

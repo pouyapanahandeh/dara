@@ -1,0 +1,15 @@
+[module]
+name = "runtime-detect"
+version = "0.1.0"
+kind = "segment"
+runtime = "toml"
+description = "Instant zero-subprocess detection for Rust, Node, Python, Go, C++, and Docker"
+
+[performance]
+timeout_ms = 10
+
+[permissions]
+fs_read = ["Cargo.toml", "package.json", "pyproject.toml", "go.mod", "Makefile", "Dockerfile"]
+env_read = ["VIRTUAL_ENV"]
+exec = []
+network = false

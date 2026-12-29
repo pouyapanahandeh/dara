@@ -1,0 +1,16 @@
+[theme]
+name = "minimal"
+layout = "single-line"
+use_color = true
+
+[glyphs]
+prompt = "❯"
+prompt_ascii = ">"
+
+[colors]
+dir = "white"
+git = "gray"
+dirty = "yellow"
+ok = "green"
+err = "red"
+muted = "gray"
