@@ -378,7 +378,7 @@ std::string render_transient_prompt(const ContextSnapshot& ctx, const Config& cf
 std::string render_dev_preview(const ContextSnapshot& ctx, const Config& cfg) {
     std::ostringstream o;
     o << "\033[1m=== Dara Live Theme & Mode Preview ===\033[0m\n\n";
-    for (const std::string& th : {"obsidian", "minimal", "cyber", "paper"}) {
+    for (const char* th : {"obsidian", "minimal", "cyber", "paper"}) {
         PromptInput in;
         in.theme_override = th;
         in.last_duration_ms = 240;

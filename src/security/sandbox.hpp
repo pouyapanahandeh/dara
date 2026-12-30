@@ -23,10 +23,23 @@ struct SandboxProbe {
     std::string detail;
 };
 
-// Called inside the forked child process right before execve().
-// Returns true if kernel sandbox was applied (or if fail_closed is false and nested/unavailable).
-// Returns false if fail_closed is true and kernel sandbox could not be enforced.
-bool apply_child_os_sandbox(const SandboxPolicy& policy);
+// Self-contained header — remove erroneous self-include
+struct PreparedSandbox {
+    bool enabled = false;
+    bool fail_closed = false;
+    bool allow_network = false;
+    bool forbid_file_writes = true;
+    std::string macos_sbpl;
+    std::string module_dir;
+    std::vector<std::string> read_paths;
+};
+
+// Pre-computes all strings & canonical paths in the parent BEFORE fork()
+// so the forked child executes zero heap allocations (POSIX & ASan safe).
+PreparedSandbox prepare_os_sandbox(const SandboxPolicy& policy);
+
+// Async-signal-safe / zero-allocation child-side enforcement right before execve().
+bool apply_prepared_os_sandbox(const PreparedSandbox& prepared);
 
 // Probes active kernel sandboxing capability in a disposable child process (safe to call from `dara doctor`).
 SandboxProbe probe_os_sandbox();

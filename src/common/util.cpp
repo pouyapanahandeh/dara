@@ -428,6 +428,38 @@ ExecResult exec_capture(
         return res;
     }
 
+    // Pre-compute argv, envp, candidate exec paths, and OS sandbox BEFORE fork()
+    // so the forked child performs ZERO heap allocations (POSIX & ASan safe).
+    PreparedSandbox prep_sb;
+    if (sandbox_policy && sandbox_policy->enabled) {
+        prep_sb = prepare_os_sandbox(*sandbox_policy);
+    }
+
+    std::vector<char*> cargs;
+    cargs.reserve(argv.size() + 1);
+    for (const auto& a : argv) cargs.push_back(const_cast<char*>(a.c_str()));
+    cargs.push_back(nullptr);
+
+    std::vector<char*> cenv;
+    std::vector<std::string> exec_candidates;
+    if (env_override.has_value()) {
+        cenv.reserve(env_override->size() + 1);
+        for (const auto& e : *env_override) cenv.push_back(const_cast<char*>(e.c_str()));
+        cenv.push_back(nullptr);
+
+        if (argv[0].find('/') != std::string::npos) {
+            exec_candidates.push_back(argv[0]);
+        } else {
+            std::string path_env = "/usr/bin:/bin:/usr/local/bin";
+            for (const auto& e : *env_override) {
+                if (starts_with(e, "PATH=")) { path_env = e.substr(5); break; }
+            }
+            for (const auto& dir : split(path_env, ':')) {
+                exec_candidates.push_back(dir + "/" + argv[0]);
+            }
+        }
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
         close(in_pipe[0]); close(in_pipe[1]);
@@ -438,12 +470,11 @@ ExecResult exec_capture(
 
     if (pid == 0) {
         setpgid(0, 0);
-        if (sandbox_policy && sandbox_policy->enabled) {
-            if (!apply_child_os_sandbox(*sandbox_policy)) {
+        if (prep_sb.enabled) {
+            if (!apply_prepared_os_sandbox(prep_sb)) {
                 _exit(126);
             }
         } else if (forbid_file_writes) {
-            // Baseline kernel-enforced zero file-write limit
             struct rlimit rl {0, 0};
             (void)setrlimit(RLIMIT_FSIZE, &rl);
         }
@@ -454,28 +485,9 @@ ExecResult exec_capture(
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
 
-        std::vector<char*> cargs;
-        cargs.reserve(argv.size() + 1);
-        for (const auto& a : argv) cargs.push_back(const_cast<char*>(a.c_str()));
-        cargs.push_back(nullptr);
-
         if (env_override.has_value()) {
-            std::vector<char*> cenv;
-            cenv.reserve(env_override->size() + 1);
-            for (const auto& e : *env_override) cenv.push_back(const_cast<char*>(e.c_str()));
-            cenv.push_back(nullptr);
-            if (argv[0].find('/') != std::string::npos) {
-                execve(cargs[0], cargs.data(), cenv.data());
-            } else {
-                // Search PATH from override or fallback /usr/bin:/bin
-                std::string path_env = "/usr/bin:/bin:/usr/local/bin";
-                for (const auto& e : *env_override) {
-                    if (starts_with(e, "PATH=")) { path_env = e.substr(5); break; }
-                }
-                for (const auto& dir : split(path_env, ':')) {
-                    std::string cand = dir + "/" + argv[0];
-                    execve(cand.c_str(), cargs.data(), cenv.data());
-                }
+            for (size_t i = 0; i < exec_candidates.size(); ++i) {
+                execve(exec_candidates[i].c_str(), cargs.data(), cenv.data());
             }
         } else {
             execvp(cargs[0], cargs.data());

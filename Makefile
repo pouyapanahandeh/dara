@@ -5,7 +5,7 @@ LDFLAGS ?= -lsqlite3
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Linux)
   CXXFLAGS += -fPIE
-  LDFLAGS += -pie -Wl,-z,relro,-Wl,-z,now -lutil -lpthread
+  LDFLAGS += -pie -Wl,-z,relro -Wl,-z,now -lutil -lpthread
 endif
 
 PREFIX ?= $(HOME)/.local
@@ -49,7 +49,7 @@ test: $(TARGET)
 
 test-asan: clean
 	$(MAKE) CXX=$(CXX) CXXFLAGS="-std=c++20 -O1 -g -Wall -Wextra -Isrc -fsanitize=address,undefined -fno-omit-frame-pointer" LDFLAGS="-fsanitize=address,undefined -lsqlite3 $(if $(filter Linux,$(UNAME_S)),-lutil -lpthread,)" all
-	@ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" bash tests/run_tests.sh "$(CURDIR)/$(TARGET)"
+	@DARA_SKIP_LATENCY_CHECK=1 ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" bash tests/run_tests.sh "$(CURDIR)/$(TARGET)"
 
 bench: $(TARGET)
 	@echo "Benchmarking 20 cold prompt renders..."

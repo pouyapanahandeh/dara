@@ -53,7 +53,6 @@ std::vector<std::string> resolve_declared_read_paths(const SandboxPolicy& p) {
         if (!expanded.empty() && expanded[0] != '/') {
             expanded = p.cwd.empty() ? expanded : (p.cwd + "/" + expanded);
         }
-        // Strip trailing glob suffix like `/**` or `/*` to get the parent directory
         while (ends_with(expanded, "/*") || ends_with(expanded, "/**")) {
             auto sl = expanded.find_last_of('/');
             if (sl == std::string::npos || sl == 0) break;
@@ -80,8 +79,7 @@ std::string sbpl_escape(const std::string& s) {
     return out;
 }
 
-// Build strict deny-by-default Apple Seatbelt SBPL profile for a prompt module
-std::string build_macos_sbpl(const SandboxPolicy& policy) {
+std::string build_macos_sbpl(const SandboxPolicy& policy, const std::vector<std::string>& read_paths) {
     std::ostringstream o;
     o << "(version 1)\n"
       << "(deny default)\n"
@@ -93,7 +91,6 @@ std::string build_macos_sbpl(const SandboxPolicy& policy) {
       << "(allow file-read-metadata)\n"
       << "(allow file-map-executable)\n";
 
-    // Minimal system runtime paths needed to execute python3, /bin/sh, or native C++ binary
     o << "(allow file-read*\n"
       << "  (literal \"/\")\n"
       << "  (literal \"/dev/null\")\n"
@@ -122,7 +119,7 @@ std::string build_macos_sbpl(const SandboxPolicy& policy) {
         }
     }
 
-    for (const auto& p : resolve_declared_read_paths(policy)) {
+    for (const auto& p : read_paths) {
         if (dir_exists(p)) {
             o << "  (subpath \"" << sbpl_escape(p) << "\")\n";
         } else {
@@ -131,7 +128,6 @@ std::string build_macos_sbpl(const SandboxPolicy& policy) {
     }
     o << ")\n";
 
-    // Restrict exec strictly to module directory + standard runtime interpreters
     o << "(allow process-exec\n"
       << "  (subpath \"/usr/bin\")\n"
       << "  (subpath \"/bin\")\n"
@@ -176,8 +172,10 @@ static int ll_restrict_self(int ruleset_fd, uint32_t flags) {
     return static_cast<int>(syscall(__NR_landlock_restrict_self, ruleset_fd, flags));
 }
 
-static void ll_allow_path(int ruleset_fd, const std::string& path, bool allow_exec) {
-    int fd = open(path.c_str(), O_PATH | O_CLOEXEC);
+// Zero-allocation helper safe to call after fork()
+static void ll_allow_cpath(int ruleset_fd, const char* path, bool allow_exec) {
+    if (!path || path[0] == '\0') return;
+    int fd = open(path, O_PATH | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st {};
     if (fstat(fd, &st) == 0) {
@@ -196,7 +194,7 @@ static void ll_allow_path(int ruleset_fd, const std::string& path, bool allow_ex
     close(fd);
 }
 
-static bool apply_linux_landlock(const SandboxPolicy& policy) {
+static bool apply_linux_landlock(const PreparedSandbox& prepared) {
     int abi = ll_create_ruleset(nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 1) return false;
 
@@ -227,7 +225,6 @@ static bool apply_linux_landlock(const SandboxPolicy& policy) {
     int ruleset_fd = ll_create_ruleset(&attr, sizeof(attr), 0);
     if (ruleset_fd < 0) return false;
 
-    // Minimal read+exec runtime paths (shared libs, python3, sh, dynamic loader)
     static const char* RUNTIME_EXEC_PATHS[] = {
         "/usr", "/lib", "/lib64", "/bin", "/sbin",
         "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
@@ -235,16 +232,14 @@ static bool apply_linux_landlock(const SandboxPolicy& policy) {
         "/dev/null", "/dev/urandom", "/dev/random", "/proc/self"
     };
     for (const char* rp : RUNTIME_EXEC_PATHS) {
-        ll_allow_path(ruleset_fd, rp, true);
+        ll_allow_cpath(ruleset_fd, rp, true);
     }
 
-    if (!policy.module_dir.empty()) {
-        ll_allow_path(ruleset_fd, policy.module_dir, true);
+    if (!prepared.module_dir.empty()) {
+        ll_allow_cpath(ruleset_fd, prepared.module_dir.c_str(), true);
     }
-
-    // Explicitly declared read-only paths from module.toml (no write, no exec!)
-    for (const auto& p : resolve_declared_read_paths(policy)) {
-        ll_allow_path(ruleset_fd, p, false);
+    for (size_t i = 0; i < prepared.read_paths.size(); ++i) {
+        ll_allow_cpath(ruleset_fd, prepared.read_paths[i].c_str(), false);
     }
 
     bool ok = (ll_restrict_self(ruleset_fd, 0) == 0);
@@ -255,7 +250,6 @@ static bool apply_linux_landlock(const SandboxPolicy& policy) {
 
 #ifdef DARA_HAS_SECCOMP
 static bool apply_linux_seccomp_no_network() {
-    // Block AF_INET (2), AF_INET6 (10), AF_PACKET (17) in socket() syscall with EACCES
     uint32_t nr_offset = static_cast<uint32_t>(offsetof(struct seccomp_data, nr));
     uint32_t arg0_offset = static_cast<uint32_t>(offsetof(struct seccomp_data, args[0]));
     uint32_t deny_eacces = SECCOMP_RET_ERRNO | (EACCES & SECCOMP_RET_DATA);
@@ -283,11 +277,26 @@ static bool apply_linux_seccomp_no_network() {
 
 } // namespace
 
-bool apply_child_os_sandbox(const SandboxPolicy& policy) {
-    if (!policy.enabled) return true;
+PreparedSandbox prepare_os_sandbox(const SandboxPolicy& policy) {
+    PreparedSandbox prep;
+    prep.enabled = policy.enabled;
+    prep.fail_closed = policy.fail_closed;
+    prep.allow_network = policy.allow_network;
+    prep.forbid_file_writes = policy.forbid_file_writes;
+    prep.module_dir = policy.module_dir;
+    if (!policy.enabled) return prep;
 
-    // Baseline POSIX resource limits on every OS
-    if (policy.forbid_file_writes) {
+    prep.read_paths = resolve_declared_read_paths(policy);
+#if defined(__APPLE__)
+    prep.macos_sbpl = build_macos_sbpl(policy, prep.read_paths);
+#endif
+    return prep;
+}
+
+bool apply_prepared_os_sandbox(const PreparedSandbox& prepared) {
+    if (!prepared.enabled) return true;
+
+    if (prepared.forbid_file_writes) {
         struct rlimit fsz {0, 0};
         (void)setrlimit(RLIMIT_FSIZE, &fsz);
     }
@@ -295,29 +304,25 @@ bool apply_child_os_sandbox(const SandboxPolicy& policy) {
     (void)setrlimit(RLIMIT_CORE, &core_lim);
 
 #if defined(__APPLE__)
-    std::string sbpl = build_macos_sbpl(policy);
     char* errbuf = nullptr;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    int rc = sandbox_init(sbpl.c_str(), 0, &errbuf);
+    int rc = sandbox_init(prepared.macos_sbpl.c_str(), 0, &errbuf);
     if (errbuf) sandbox_free_error(errbuf);
 #pragma clang diagnostic pop
     if (rc == 0) return true;
-
-    // If Dara itself runs inside an outer Seatbelt sandbox (IDE/container), nested sandbox_init returns EPERM.
-    // Fail closed when corporate policy sets `require_os_sandbox = true` unless already sandboxed cleanly.
-    return !policy.fail_closed;
+    return !prepared.fail_closed;
 
 #elif defined(__linux__)
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-        return !policy.fail_closed;
+        return !prepared.fail_closed;
     }
     bool ll_ok = false;
     bool sc_ok = true;
 #ifdef DARA_HAS_LANDLOCK
-    ll_ok = apply_linux_landlock(policy);
+    ll_ok = apply_linux_landlock(prepared);
 #endif
-    if (!policy.allow_network) {
+    if (!prepared.allow_network) {
 #ifdef DARA_HAS_SECCOMP
         sc_ok = apply_linux_seccomp_no_network();
 #else
@@ -325,9 +330,9 @@ bool apply_child_os_sandbox(const SandboxPolicy& policy) {
 #endif
     }
     if (ll_ok && sc_ok) return true;
-    return !policy.fail_closed;
+    return !prepared.fail_closed;
 #else
-    return !policy.fail_closed;
+    return !prepared.fail_closed;
 #endif
 }
 
@@ -343,30 +348,32 @@ SandboxProbe probe_os_sandbox() {
     return p;
 #endif
 
+    // Pre-build sandbox payload BEFORE fork() so forked child performs zero heap allocations (ASan/POSIX safe)
+    SandboxPolicy sp;
+    sp.enabled = true;
+    sp.fail_closed = true;
+    sp.allow_network = false;
+    sp.forbid_file_writes = true;
+    PreparedSandbox prep = prepare_os_sandbox(sp);
+
     pid_t pid = fork();
     if (pid < 0) {
         p.detail = "fork failed";
         return p;
     }
     if (pid == 0) {
-        SandboxPolicy sp;
-        sp.enabled = true;
-        sp.fail_closed = true;
-        sp.allow_network = false;
-        sp.forbid_file_writes = true;
 #if defined(__APPLE__)
-        std::string sbpl = build_macos_sbpl(sp);
         char* errbuf = nullptr;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        int rc = sandbox_init(sbpl.c_str(), 0, &errbuf);
+        int rc = sandbox_init(prep.macos_sbpl.c_str(), 0, &errbuf);
         bool already_sb = (errbuf && std::strstr(errbuf, "Operation not permitted") != nullptr);
         if (errbuf) sandbox_free_error(errbuf);
 #pragma clang diagnostic pop
         if (rc == 0) _exit(0);
         _exit(already_sb ? 2 : 1);
 #elif defined(__linux__)
-        bool ok = apply_child_os_sandbox(sp);
+        bool ok = apply_prepared_os_sandbox(prep);
         _exit(ok ? 0 : 1);
 #else
         _exit(1);

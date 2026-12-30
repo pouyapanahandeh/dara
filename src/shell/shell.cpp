@@ -350,7 +350,8 @@ PtyExecResult execute_in_pty_or_subshell(const std::string& command) {
             if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
                 ssize_t n = read(master_fd, buf, sizeof(buf));
                 if (n > 0) {
-                    (void)write(STDOUT_FILENO, buf, static_cast<size_t>(n));
+                    ssize_t wr = write(STDOUT_FILENO, buf, static_cast<size_t>(n));
+                    (void)wr;
                     if (res.captured_output.size() < MAX_BLOCK) {
                         res.captured_output.append(buf, static_cast<size_t>(n));
                     }
@@ -360,7 +361,10 @@ PtyExecResult execute_in_pty_or_subshell(const std::string& command) {
             }
             if (pfds[1].revents & POLLIN) {
                 ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-                if (n > 0) (void)write(master_fd, buf, static_cast<size_t>(n));
+                if (n > 0) {
+                    ssize_t wr = write(master_fd, buf, static_cast<size_t>(n));
+                    (void)wr;
+                }
             }
         } else {
             int st = 0;
