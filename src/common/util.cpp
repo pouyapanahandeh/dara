@@ -1,4 +1,5 @@
 #include "common/util.hpp"
+#include "security/sandbox.hpp"
 
 #include <algorithm>
 #include <array>
@@ -413,7 +414,8 @@ ExecResult exec_capture(
     int timeout_ms,
     const std::string& stdin_data,
     const std::optional<std::vector<std::string>>& env_override,
-    bool forbid_file_writes
+    bool forbid_file_writes,
+    const SandboxPolicy* sandbox_policy
 ) {
     ExecResult res;
     if (argv.empty()) return res;
@@ -436,8 +438,12 @@ ExecResult exec_capture(
 
     if (pid == 0) {
         setpgid(0, 0);
-        if (forbid_file_writes) {
-            // DARA-04: Kernel-enforced zero file-write limit for untrusted prompt segment modules
+        if (sandbox_policy && sandbox_policy->enabled) {
+            if (!apply_child_os_sandbox(*sandbox_policy)) {
+                _exit(126);
+            }
+        } else if (forbid_file_writes) {
+            // Baseline kernel-enforced zero file-write limit
             struct rlimit rl {0, 0};
             (void)setrlimit(RLIMIT_FSIZE, &rl);
         }

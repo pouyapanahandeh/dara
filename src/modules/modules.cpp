@@ -1,6 +1,8 @@
 #include "modules/modules.hpp"
 #include "common/toml.hpp"
 #include "common/util.hpp"
+#include "security/audit.hpp"
+#include "security/sandbox.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -234,15 +236,32 @@ std::vector<ExtraSegment> evaluate_module_segments(
         if (m.builtin && is_reserved_builtin_name(m.name)) {
             continue;
         }
+        // Corporate Managed Policy: restrict third-party modules to IT allowlist
+        if (cfg.policy.loaded && !m.builtin && !cfg.policy.allow_third_party_modules) {
+            bool allowed = std::find(cfg.policy.allowed_modules.begin(), cfg.policy.allowed_modules.end(), m.name)
+                           != cfg.policy.allowed_modules.end();
+            if (!allowed) {
+                append_audit_event(cfg, mode_to_string(ctx.mode), "module_blocked", "org-module-allowlist", ctx.cwd, m.name);
+                continue;
+            }
+        }
         // DARA-04: Block execution if module declares unsafe permissions
         if (has_unsafe_permissions(m)) {
+            append_audit_event(cfg, mode_to_string(ctx.mode), "module_blocked", "unsafe-permissions", ctx.cwd, m.name);
             continue;
         }
         // DARA-04: Verify SHA-256 against dara.lock at runtime before executing modules
-        if (has_lock && !m.builtin) {
-            std::string pinned = lock_doc.get_string(m.name + ".sha256");
-            if (pinned.empty() || pinned != m.sha256) {
+        if (enforce_lockfile && !m.builtin) {
+            if (cfg.policy.loaded && cfg.policy.require_lockfile && !has_lock) {
+                append_audit_event(cfg, mode_to_string(ctx.mode), "module_blocked", "missing-lockfile", ctx.cwd, m.name);
                 continue;
+            }
+            if (has_lock) {
+                std::string pinned = lock_doc.get_string(m.name + ".sha256");
+                if (pinned.empty() || pinned != m.sha256) {
+                    append_audit_event(cfg, mode_to_string(ctx.mode), "module_blocked", "lockfile-sha256-mismatch", ctx.cwd, m.name);
+                    continue;
+                }
             }
         }
 
@@ -291,12 +310,33 @@ std::vector<ExtraSegment> evaluate_module_segments(
             }
 
             std::vector<std::string> argv;
-            if (ends_with(ep, ".py")) argv = {"python3", "-I", ep};
-            else if (ends_with(ep, ".sh")) argv = {"/bin/sh", ep};
-            else argv = {ep};
+            if (ends_with(ep, ".py")) {
+                std::string py = "python3";
+#if defined(__APPLE__)
+                // Avoid slow /usr/bin/python3 xcrun shim writing cache files under Seatbelt
+                if (file_exists("/Library/Developer/CommandLineTools/usr/bin/python3")) {
+                    py = "/Library/Developer/CommandLineTools/usr/bin/python3";
+                }
+#endif
+                argv = {py, "-I", ep};
+            } else if (ends_with(ep, ".sh")) {
+                argv = {"/bin/sh", ep};
+            } else {
+                argv = {ep};
+            }
 
-            // Enforce RLIMIT_FSIZE=0 so prompt modules cannot create or modify files on disk
-            auto res = exec_capture(argv, std::max(10, m.timeout_ms), ctx_json, env, /*forbid_file_writes=*/true);
+            // Enforce OS-level kernel sandbox (Landlock+seccomp on Linux, Seatbelt SBPL on macOS) + RLIMIT_FSIZE=0
+            SandboxPolicy sp;
+            sp.enabled = true;
+            sp.fail_closed = cfg.policy.loaded && cfg.policy.require_os_sandbox;
+            sp.allow_network = m.permissions.network;
+            sp.forbid_file_writes = true;
+            sp.module_dir = m.dir_path;
+            sp.cwd = ctx.cwd;
+            sp.fs_read = m.permissions.fs_read;
+            sp.exec_allow = m.permissions.exec;
+
+            auto res = exec_capture(argv, std::max(10, m.timeout_ms), ctx_json, env, /*forbid_file_writes=*/true, &sp);
             if (!res.timed_out && res.exit_code == 0) {
                 std::string raw = trim(res.stdout_str);
                 if (!raw.empty()) {

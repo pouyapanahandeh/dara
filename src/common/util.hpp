@@ -7,6 +7,8 @@
 
 namespace dara {
 
+struct SandboxPolicy;
+
 std::string trim(const std::string& s);
 std::string to_lower(const std::string& s);
 std::vector<std::string> split(const std::string& s, char delim);
@@ -60,7 +62,8 @@ ExecResult exec_capture(
     int timeout_ms = 50,
     const std::string& stdin_data = "",
     const std::optional<std::vector<std::string>>& env_override = std::nullopt,
-    bool forbid_file_writes = false
+    bool forbid_file_writes = false,
+    const SandboxPolicy* sandbox_policy = nullptr
 );
 
 } // namespace dara
