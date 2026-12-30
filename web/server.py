@@ -375,6 +375,16 @@ def main():
     if not BIN_PATH.exists():
         sys.stderr.write(f"ERROR: Dara binary not found at {BIN_PATH}. Run `make` first.\n")
         sys.exit(1)
+    # Honor corporate managed policy `disable_web_playground = true`
+    _, pol_out, _, _ = run_dara(["policy", "show", "--json"])
+    try:
+        pol = json.loads(pol_out)
+        if pol.get("disable_web_playground"):
+            org = pol.get("org_name") or "organization policy"
+            sys.stderr.write(f"ERROR: Dara web playground is disabled by {org} ({pol.get('source_path')}).\n")
+            sys.exit(126)
+    except Exception:
+        pass
     ensure_initialized()
     server = ThreadingHTTPServer(("127.0.0.1", PORT), DaraHandler)
     print(f"Dara Web Terminal running at http://127.0.0.1:{PORT}", flush=True)

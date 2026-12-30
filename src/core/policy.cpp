@@ -1,0 +1,95 @@
+#include "core/policy.hpp"
+#include "common/toml.hpp"
+#include "common/util.hpp"
+
+#include <sstream>
+
+namespace dara {
+
+ManagedPolicy load_managed_policy() {
+    ManagedPolicy p;
+
+    // 1. Check root-owned system MDM/IT policy locations FIRST (cannot be overridden by user env vars!)
+    std::vector<std::string> sys_paths = {
+#if defined(__APPLE__)
+        "/Library/Application Support/Dara/policy.toml",
+#endif
+        "/etc/dara/policy.toml"
+    };
+
+    std::string chosen;
+    for (const auto& sp : sys_paths) {
+        if (file_exists(sp)) {
+            chosen = sp;
+            p.system_managed = true;
+            break;
+        }
+    }
+
+    // 2. Only allow DARA_POLICY_PATH when NO system policy exists (for CI & staging tests)
+    if (chosen.empty() && has_env("DARA_POLICY_PATH")) {
+        std::string env_p = expand_home(get_env_str("DARA_POLICY_PATH"));
+        if (file_exists(env_p)) {
+            chosen = env_p;
+            p.system_managed = false;
+        }
+    }
+
+    if (chosen.empty()) return p;
+
+    TomlDoc doc;
+    if (!doc.load_file(chosen)) return p;
+
+    p.loaded = true;
+    p.source_path = chosen;
+    p.org_name = sanitize_terminal_text(doc.get_string("policy.org_name", ""));
+    p.lock_agent_policy = to_lower(trim(doc.get_string("policy.lock_agent_policy", "")));
+    p.forbid_permissive_mode = doc.get_bool("policy.forbid_permissive_mode", false);
+    p.allow_third_party_modules = doc.get_bool("policy.allow_third_party_modules", true);
+    p.allowed_modules = doc.get_array("policy.allowed_modules");
+    p.require_lockfile = doc.get_bool("policy.require_lockfile", false);
+    p.require_os_sandbox = doc.get_bool("policy.require_os_sandbox", false);
+    p.disable_web_playground = doc.get_bool("policy.disable_web_playground", false);
+
+    p.audit_log_enabled = doc.get_bool("policy.audit_log_enabled", false);
+    p.audit_log_path = doc.get_string("policy.audit_log_path", "");
+
+    p.extra_denied_commands = doc.get_array("policy.extra_denied_commands");
+    p.extra_prod_patterns = doc.get_array("policy.extra_prod_patterns");
+    return p;
+}
+
+std::string managed_policy_to_json(const ManagedPolicy& p) {
+    auto arr_json = [](const std::vector<std::string>& v) {
+        std::ostringstream s;
+        s << "[";
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i > 0) s << ",";
+            s << "\"" << json_escape(v[i]) << "\"";
+        }
+        s << "]";
+        return s.str();
+    };
+
+    std::ostringstream o;
+    o << "{"
+      << "\"loaded\":" << (p.loaded ? "true" : "false") << ","
+      << "\"system_managed\":" << (p.system_managed ? "true" : "false") << ","
+      << "\"source_path\":\"" << json_escape(p.source_path) << "\","
+      << "\"org_name\":\"" << json_escape(p.org_name) << "\","
+      << "\"lock_agent_policy\":\"" << json_escape(p.lock_agent_policy) << "\","
+      << "\"forbid_permissive_mode\":" << (p.forbid_permissive_mode ? "true" : "false") << ","
+      << "\"allow_third_party_modules\":" << (p.allow_third_party_modules ? "true" : "false") << ","
+      << "\"allowed_modules\":" << arr_json(p.allowed_modules) << ","
+      << "\"require_lockfile\":" << (p.require_lockfile ? "true" : "false") << ","
+      << "\"require_os_sandbox\":" << (p.require_os_sandbox ? "true" : "false") << ","
+      << "\"disable_web_playground\":" << (p.disable_web_playground ? "true" : "false") << ","
+      << "\"audit_log_enabled\":" << (p.audit_log_enabled ? "true" : "false") << ","
+      << "\"audit_log_path\":\"" << json_escape(p.audit_log_path) << "\","
+      << "\"extra_denied_commands\":" << arr_json(p.extra_denied_commands) << ","
+      << "\"extra_prod_patterns\":" << arr_json(p.extra_prod_patterns)
+      << "}";
+    return o.str();
+}
+
+} // namespace dara

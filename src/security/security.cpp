@@ -291,6 +291,23 @@ GuardResult evaluate_guard_recursive(const std::string& command, const ContextSn
 
     bool is_agent = (ctx.mode == SessionMode::Agent || ctx.mode == SessionMode::Ci);
 
+    // Corporate Managed Policy custom denied command patterns (enforced in ALL modes)
+    if (cfg.policy.loaded && !cfg.policy.extra_denied_commands.empty()) {
+        std::string low_cmd = to_lower(trim(command));
+        for (const auto& pat : cfg.policy.extra_denied_commands) {
+            std::string lp = to_lower(trim(pat));
+            if (!lp.empty() && low_cmd.find(lp) != std::string::npos) {
+                res.rule_id = "org-policy-deny";
+                res.severity = "high";
+                res.reason = "Blocked by organization policy" +
+                             (cfg.policy.org_name.empty() ? "" : (" (" + cfg.policy.org_name + ")")) +
+                             ": matched denied pattern '" + pat + "'.";
+                res.action = GuardAction::Deny;
+                return res;
+            }
+        }
+    }
+
     // 0. Recursively inspect all nested $(...), `...`, <(...), and (...) subcommands first
     for (const auto& sub : extract_nested_subcommands(command)) {
         if (trim(sub) == trim(command)) continue;
@@ -604,8 +621,8 @@ bool redact_private_key_blocks_linear(std::string& text) {
 
 GuardResult evaluate_command_guard(const std::string& command, const ContextSnapshot& ctx, const Config& cfg) {
     GuardResult res;
-    if (!cfg.security_confirm_destructive && ctx.mode == SessionMode::Human) return res;
-    if (cfg.agent_policy_profile == "permissive" && ctx.mode == SessionMode::Agent) return res;
+    if (!cfg.security_confirm_destructive && ctx.mode == SessionMode::Human && !cfg.policy.forbid_permissive_mode) return res;
+    if (cfg.agent_policy_profile == "permissive" && ctx.mode == SessionMode::Agent && !cfg.policy.forbid_permissive_mode) return res;
     return evaluate_guard_recursive(command, ctx, cfg, 0);
 }
 

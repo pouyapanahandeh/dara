@@ -2,9 +2,12 @@
 #include "common/util.hpp"
 #include "core/config.hpp"
 #include "core/context.hpp"
+#include "core/policy.hpp"
 #include "history/history.hpp"
 #include "modules/modules.hpp"
 #include "prompt/prompt.hpp"
+#include "security/audit.hpp"
+#include "security/sandbox.hpp"
 #include "security/security.hpp"
 #include "shell/shell.hpp"
 
@@ -44,9 +47,11 @@ MODULAR SDK & THEMES:
   dara new theme <name>
   dara test [module_dir]        Run module tests & latency checks
 
-SYSTEM:
+SYSTEM & ENTERPRISE:
   dara config <init|path|show>  Initialize or inspect ~/.config/dara/config.toml
-  dara doctor [--json]          Run health, latency, and security diagnostics
+  dara policy show [--json]     Inspect active corporate MDM/IT managed policy
+  dara audit <verify|tail>      Verify SHA-256 hash-chained SIEM audit log
+  dara doctor [--json]          Run health, latency, sandbox & security diagnostics
   dara --version
 )";
 }
@@ -189,6 +194,7 @@ int main(int argc, char** argv) {
         auto ctx = collect_context(cfg, mode, true);
         auto guard = evaluate_command_guard(target, ctx, cfg);
         if (guard.action != GuardAction::Allow) {
+            append_audit_event(cfg, mode_to_string(ctx.mode), "guard_deny", guard.rule_id, ctx.cwd, target);
             if (as_json) {
                 std::cout << "{\"blocked\":true,\"guard\":" << guard_result_to_json(guard) << "}\n";
             } else {
@@ -207,6 +213,11 @@ int main(int argc, char** argv) {
             if (std::find(redacted_labels.begin(), redacted_labels.end(), l) == redacted_labels.end()) {
                 redacted_labels.push_back(l);
             }
+        }
+        if (!redacted_labels.empty()) {
+            append_audit_event(cfg, mode_to_string(ctx.mode), "secret_redacted", redacted_labels[0], ctx.cwd, target);
+        } else {
+            append_audit_event(cfg, mode_to_string(ctx.mode), "exec", "exit:" + std::to_string(exec_res.exit_code), ctx.cwd, target);
         }
 
         // Record in SQLite block store (unless command itself contains secrets)
@@ -449,6 +460,63 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (cmd == "policy") {
+        std::string sub = args.size() >= 2 ? args[1] : "show";
+        if (sub == "show" || sub == "--json") {
+            if (has_flag(args, "--json") || sub == "--json") {
+                std::cout << managed_policy_to_json(cfg.policy) << "\n";
+            } else if (!cfg.policy.loaded) {
+                std::cout << "No corporate managed policy active.\n"
+                          << "MDM paths: /Library/Application Support/Dara/policy.toml (macOS), /etc/dara/policy.toml (Linux)\n";
+            } else {
+                std::cout << "Managed Policy Active:\n"
+                          << "  Organization:          " << (cfg.policy.org_name.empty() ? "(unnamed)" : cfg.policy.org_name) << "\n"
+                          << "  Source:                " << cfg.policy.source_path << (cfg.policy.system_managed ? " (root/system)" : " (env)") << "\n"
+                          << "  Agent Policy Lock:     " << (cfg.policy.lock_agent_policy.empty() ? "unlocked" : cfg.policy.lock_agent_policy) << "\n"
+                          << "  Forbid Permissive:     " << (cfg.policy.forbid_permissive_mode ? "yes" : "no") << "\n"
+                          << "  3rd-Party Modules:     " << (cfg.policy.allow_third_party_modules ? "allowed" : "restricted to allowlist") << "\n"
+                          << "  Require Lockfile:      " << (cfg.policy.require_lockfile ? "yes" : "no") << "\n"
+                          << "  Require OS Sandbox:    " << (cfg.policy.require_os_sandbox ? "yes (fail-closed)" : "best-effort") << "\n"
+                          << "  Disable Web Playground:" << (cfg.policy.disable_web_playground ? " yes" : " no") << "\n"
+                          << "  Audit Log Enabled:     " << (cfg.policy.audit_log_enabled ? "yes" : "no") << "\n";
+            }
+            return 0;
+        }
+        std::cerr << "Usage: dara policy show [--json]\n";
+        return 2;
+    }
+
+    if (cmd == "audit") {
+        std::string sub = args.size() >= 2 ? args[1] : "verify";
+        std::string apath = resolve_audit_log_path(cfg);
+        if (sub == "verify") {
+            auto vr = verify_audit_log(apath);
+            if (has_flag(args, "--json")) {
+                std::cout << audit_verify_to_json(vr) << "\n";
+            } else {
+                std::cout << (vr.ok ? "[OK] " : "[FAIL] ") << vr.detail << " (" << vr.path << ")\n";
+            }
+            return vr.ok ? 0 : 1;
+        }
+        if (sub == "tail") {
+            int limit = 20;
+            try { limit = std::stoi(get_flag(args, "--last", "20")); } catch (...) {}
+            auto evs = read_audit_tail(apath, limit);
+            if (has_flag(args, "--json")) {
+                std::cout << audit_events_to_json(evs) << "\n";
+            } else {
+                if (evs.empty()) std::cout << "No audit entries recorded at " << apath << "\n";
+                for (const auto& e : evs) {
+                    std::cout << "#" << e.seq << " [" << e.mode << " · " << e.event << " · " << e.rule << "] "
+                              << e.summary << " (" << e.hash.substr(0, 12) << ")\n";
+                }
+            }
+            return 0;
+        }
+        std::cerr << "Usage: dara audit <verify|tail> [--last N] [--json]\n";
+        return 2;
+    }
+
     if (cmd == "doctor") {
         int64_t t0 = now_ms();
         auto ctx = collect_context(cfg, "", true);
@@ -459,6 +527,8 @@ int main(int argc, char** argv) {
         auto mods = discover_modules(cfg);
         auto issues = audit_modules(mods);
         HistoryStore hs;
+        auto sb = probe_os_sandbox();
+        auto av = verify_audit_log(resolve_audit_log_path(cfg));
 
         if (has_flag(args, "--json")) {
             std::ostringstream o;
@@ -472,7 +542,15 @@ int main(int argc, char** argv) {
               << "\"modules_discovered\":" << mods.size() << ","
               << "\"audit_issues\":" << issues.size() << ","
               << "\"history_db_open\":" << (hs.is_open() ? "true" : "false") << ","
-              << "\"blocks_recorded\":" << hs.total_count()
+              << "\"blocks_recorded\":" << hs.total_count() << ","
+              << "\"sandbox_backend\":\"" << json_escape(sb.backend) << "\","
+              << "\"sandbox_kernel_enforced\":" << (sb.kernel_enforced ? "true" : "false") << ","
+              << "\"sandbox_nested\":" << (sb.nested_sandbox ? "true" : "false") << ","
+              << "\"sandbox_detail\":\"" << json_escape(sb.detail) << "\","
+              << "\"managed_policy_loaded\":" << (cfg.policy.loaded ? "true" : "false") << ","
+              << "\"managed_policy_org\":\"" << json_escape(cfg.policy.org_name) << "\","
+              << "\"audit_log_enabled\":" << (cfg.audit_log_enabled ? "true" : "false") << ","
+              << "\"audit_chain_ok\":" << (av.ok ? "true" : "false")
               << "}";
             std::cout << o.str() << "\n";
         } else {
@@ -480,6 +558,9 @@ int main(int argc, char** argv) {
                       << "  [OK] Mode:           " << mode_to_string(ctx.mode) << " (" << ctx.mode_reason << ")\n"
                       << "  [OK] Theme:          " << cfg.theme << "\n"
                       << "  [OK] Prompt render:  " << prompt_ms << "ms (budget <= 50ms)\n"
+                      << "  [OK] OS Sandbox:     " << sb.backend << " (" << sb.detail << ")\n"
+                      << "  [OK] Managed Policy: " << (cfg.policy.loaded ? (cfg.policy.org_name.empty() ? "active" : cfg.policy.org_name) : "none") << "\n"
+                      << "  [OK] Audit Chain:    " << (av.ok ? "verified" : "TAMPERED") << " (" << av.total_entries << " entries)\n"
                       << "  [OK] Modules found:  " << mods.size() << " (" << issues.size() << " audit notes)\n"
                       << "  [OK] Block history:  " << (hs.is_open() ? "ready" : "error") << " (" << hs.total_count() << " blocks)\n";
         }

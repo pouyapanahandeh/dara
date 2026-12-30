@@ -119,6 +119,8 @@ Config load_config(const std::string& explicit_path) {
         cfg.security_block_secret_in_history = doc.get_bool("security.block_secret_in_history", cfg.security_block_secret_in_history);
         cfg.security_confirm_destructive = doc.get_bool("security.confirm_destructive", cfg.security_confirm_destructive);
         cfg.security_prod_context_banner = doc.get_bool("security.prod_context_banner", cfg.security_prod_context_banner);
+        cfg.audit_log_enabled = doc.get_bool("security.audit_log_enabled", cfg.audit_log_enabled);
+        cfg.audit_log_path = doc.get_string("security.audit_log_path", cfg.audit_log_path);
 
         cfg.enabled_modules = doc.get_array("modules.enabled", cfg.enabled_modules);
     }
@@ -126,6 +128,29 @@ Config load_config(const std::string& explicit_path) {
     // Env overrides for quick preview/testing
     if (has_env("DARA_THEME")) cfg.theme = get_env_str("DARA_THEME");
     if (has_env("DARA_ASCII")) cfg.nerd_fonts = "false";
+
+    // Apply corporate ManagedPolicy LAST so IT controls cannot be weakened by user config or env vars
+    cfg.policy = load_managed_policy();
+    if (cfg.policy.loaded) {
+        if (cfg.policy.forbid_permissive_mode && to_lower(cfg.agent_policy_profile) == "permissive") {
+            cfg.agent_policy_profile = "safe-default";
+        }
+        if (cfg.policy.lock_agent_policy == "strict" || cfg.policy.lock_agent_policy == "safe-default") {
+            cfg.agent_policy_profile = cfg.policy.lock_agent_policy;
+        }
+        if (cfg.policy.audit_log_enabled) {
+            cfg.audit_log_enabled = true;
+            if (!cfg.policy.audit_log_path.empty()) {
+                cfg.audit_log_path = cfg.policy.audit_log_path;
+            }
+        }
+        if (cfg.policy.forbid_permissive_mode) {
+            cfg.security_block_secret_in_history = true;
+            cfg.security_confirm_destructive = true;
+            cfg.security_prod_context_banner = true;
+            cfg.agent_redact_secrets = true;
+        }
+    }
     return cfg;
 }
 

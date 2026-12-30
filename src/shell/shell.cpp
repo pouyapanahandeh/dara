@@ -4,6 +4,7 @@
 #include "history/history.hpp"
 #include "modules/modules.hpp"
 #include "prompt/prompt.hpp"
+#include "security/audit.hpp"
 #include "security/security.hpp"
 
 #include <algorithm>
@@ -586,6 +587,7 @@ int run_native_shell(Config cfg, const std::string& cli_mode_override) {
                 std::string req = to_lower(trim(cmd.substr(sp + 1)));
                 // DARA-06: Forbid downgrading an agent-latched session to human/hybrid
                 if (agent_session_latched && (req == "human" || req == "hybrid")) {
+                    append_audit_event(cfg, mode_to_string(ctx.mode), "agent_downgrade_attempt", "agent-latch", ctx.cwd, cmd);
                     std::cerr << "[dara-guard] Agent policy blocks downgrading session mode to `" << req << "`.\n";
                     last_exit = 126; last_dur = 0;
                     continue;
@@ -621,6 +623,7 @@ int run_native_shell(Config cfg, const std::string& cli_mode_override) {
         // Security AST Guardrail Check
         auto guard = evaluate_command_guard(cmd, ctx, cfg);
         if (guard.action == GuardAction::Deny) {
+            append_audit_event(cfg, mode_to_string(ctx.mode), "guard_deny", guard.rule_id, ctx.cwd, cmd);
             if (ctx.mode == SessionMode::Agent || ctx.mode == SessionMode::Ci) {
                 std::cerr << guard_result_to_json(guard) << "\n";
             } else {
@@ -635,16 +638,19 @@ int run_native_shell(Config cfg, const std::string& cli_mode_override) {
                       << "Type '" << guard.confirm_token << "' to proceed, or press Enter to cancel: " << std::flush;
             std::string confirm;
             if (!std::getline(std::cin, confirm) || trim(confirm) != guard.confirm_token) {
+                append_audit_event(cfg, mode_to_string(ctx.mode), "guard_cancelled", guard.rule_id, ctx.cwd, cmd);
                 std::cerr << "Command cancelled by Dara Guard.\n";
                 last_exit = 126;
                 last_dur = 0;
                 continue;
             }
+            append_audit_event(cfg, mode_to_string(ctx.mode), "guard_confirmed", guard.rule_id, ctx.cwd, cmd);
         }
 
         // Secret scan before execution & history persistence
         auto cmd_sec = scan_and_redact_secrets(cmd);
         if (cmd_sec.found && cfg.security_block_secret_in_history) {
+            append_audit_event(cfg, mode_to_string(ctx.mode), "secret_detected_in_cmd", "history-hygiene", ctx.cwd, cmd);
             std::cerr << "\033[38;5;220m[dara-guard] Secret detected in command — omitted from persistent history.\033[0m\n";
         }
 

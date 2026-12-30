@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/policy.hpp"
+
 #include <string>
 #include <vector>
 
@@ -38,8 +40,15 @@ struct Config {
     bool security_confirm_destructive = true;
     bool security_prod_context_banner = true;
 
+    // Audit logging (can be enabled by user config or locked on by corporate ManagedPolicy)
+    bool audit_log_enabled = false;
+    std::string audit_log_path;
+
     // Modules
     std::vector<std::string> enabled_modules = {"git-smart", "runtime-detect", "cloud-guard"};
+
+    // Corporate MDM/IT Managed Policy (always overrides user config)
+    ManagedPolicy policy;
 
     std::string config_path;
 };

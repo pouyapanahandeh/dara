@@ -128,13 +128,19 @@ std::vector<RuntimeInfo> collect_runtimes(const std::string& cwd) {
     return out;
 }
 
-bool looks_like_prod(const std::string& s) {
+bool looks_like_prod(const std::string& s, const std::vector<std::string>& extra_patterns) {
     std::string l = to_lower(s);
-    return l.find("prod") != std::string::npos || l.find("prd") != std::string::npos ||
-           l.find("live") != std::string::npos;
+    if (l.find("prod") != std::string::npos || l.find("prd") != std::string::npos ||
+        l.find("live") != std::string::npos) {
+        return true;
+    }
+    for (const auto& pat : extra_patterns) {
+        if (!pat.empty() && l.find(to_lower(pat)) != std::string::npos) return true;
+    }
+    return false;
 }
 
-CloudInfo collect_cloud() {
+CloudInfo collect_cloud(const Config& cfg) {
     CloudInfo c;
     c.aws_profile = get_env_str("AWS_PROFILE");
     if (c.aws_profile.empty()) c.aws_profile = get_env_str("AWS_DEFAULT_PROFILE");
@@ -169,13 +175,13 @@ CloudInfo collect_cloud() {
     c.gcp_project = sanitize_terminal_text(c.gcp_project);
     c.k8s_context = sanitize_terminal_text(c.k8s_context);
 
-    if (looks_like_prod(c.aws_profile)) {
+    if (looks_like_prod(c.aws_profile, cfg.policy.extra_prod_patterns)) {
         c.is_prod = true;
         c.prod_reason = "AWS_PROFILE=" + c.aws_profile;
-    } else if (looks_like_prod(c.k8s_context)) {
+    } else if (looks_like_prod(c.k8s_context, cfg.policy.extra_prod_patterns)) {
         c.is_prod = true;
         c.prod_reason = "k8s:" + c.k8s_context;
-    } else if (looks_like_prod(c.gcp_project)) {
+    } else if (looks_like_prod(c.gcp_project, cfg.policy.extra_prod_patterns)) {
         c.is_prod = true;
         c.prod_reason = "gcp:" + c.gcp_project;
     }
@@ -205,7 +211,7 @@ ContextSnapshot collect_context(const Config& cfg, const std::string& cli_mode_o
         return collect_git(ctx.cwd, budget, true);
     });
     ctx.runtimes = collect_runtimes(ctx.cwd);
-    ctx.cloud = collect_cloud();
+    ctx.cloud = collect_cloud(cfg);
     ctx.git = git_fut.get();
 
     ctx.collect_ms = now_ms() - t0;
