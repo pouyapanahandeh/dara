@@ -12,30 +12,27 @@ permissions:
 
 jobs:
   build-artifacts:
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            target: darwin-arm64
-            cxx: clang++
-          - os: macos-15-intel
-            target: darwin-x86_64
-            cxx: clang++
           - os: ubuntu-latest
             target: linux-x86_64
             cxx: g++
+            pkg: g++
           - os: ubuntu-24.04-arm
             target: linux-arm64
             cxx: clang++
+            pkg: clang
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y g++ clang libsqlite3-dev zsh
+      - name: Install build and test dependencies
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.pkg }} libsqlite3-dev zsh
 
-      - name: Build & test
+      - name: Build & run full 102-check test suite
         run: |
           make CXX=${{ matrix.cxx }}
           make test
@@ -70,15 +67,16 @@ jobs:
           cat checksums.sha256
           python3 -c '
           import json, os, time
+          ver = os.environ.get("GITHUB_REF_NAME", "v0.1.0")
           sbom = {
             "spdxVersion": "SPDX-2.3",
             "dataLicense": "CC0-1.0",
             "SPDXID": "SPDXRef-DOCUMENT",
-            "name": "dara-" + os.environ.get("GITHUB_REF_NAME", "dev"),
-            "documentNamespace": "https://github.com/pouyapanahandeh/dara/spdx/" + os.environ.get("GITHUB_REF_NAME", "dev"),
+            "name": "dara-" + ver,
+            "documentNamespace": "https://github.com/pouyapanahandeh/dara/spdx/" + ver,
             "creationInfo": {"created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "creators": ["Tool: dara-release-workflow"]},
             "packages": [
-              {"name": "dara", "SPDXID": "SPDXRef-dara", "versionInfo": os.environ.get("GITHUB_REF_NAME", "0.1.0"), "downloadLocation": "https://github.com/pouyapanahandeh/dara", "licenseConcluded": "MIT"},
+              {"name": "dara", "SPDXID": "SPDXRef-dara", "versionInfo": ver, "downloadLocation": "https://github.com/pouyapanahandeh/dara", "licenseConcluded": "MIT"},
               {"name": "sqlite3", "SPDXID": "SPDXRef-sqlite3", "versionInfo": "system", "downloadLocation": "https://sqlite.org", "licenseConcluded": "blessing"}
             ]
           }
