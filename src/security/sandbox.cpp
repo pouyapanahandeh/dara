@@ -255,14 +255,14 @@ static bool apply_linux_seccomp_no_network() {
     uint32_t deny_eacces = SECCOMP_RET_ERRNO | (EACCES & SECCOMP_RET_DATA);
 
     struct sock_filter filter[] = {
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, nr_offset),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(__NR_socket), 0, 5),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg0_offset),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 3, 0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 2, 0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_PACKET, 1, 0),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        BPF_STMT(BPF_RET | BPF_K, deny_eacces),
+        /* [0] */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, nr_offset),
+        /* [1] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(__NR_socket), 0, 4), // != socket -> [6] ALLOW
+        /* [2] */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg0_offset),
+        /* [3] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 3, 0),   // -> [7] DENY
+        /* [4] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 2, 0),  // -> [7] DENY
+        /* [5] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_PACKET, 1, 0), // -> [7] DENY
+        /* [6] */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        /* [7] */ BPF_STMT(BPF_RET | BPF_K, deny_eacces),
     };
 
     struct sock_fprog prog {};
