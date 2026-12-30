@@ -5,6 +5,7 @@
 > Named after Old Persian ***Dārayavauš*** (*"upholder of the good / order"*). Zero third-party runtime dependencies, ~3.3 ms prompt rendering, OS-kernel module sandboxing, and native AI-agent support out of the box.
 
 [![CI](https://github.com/pouyapanahandeh/dara/actions/workflows/ci.yml/badge.svg)](https://github.com/pouyapanahandeh/dara/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pouyapanahandeh/dara)](https://github.com/pouyapanahandeh/dara/releases/latest)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Tests: 102 Passing](https://img.shields.io/badge/tests-102%20passing-brightgreen.svg)
 
@@ -12,25 +13,26 @@
 
 ## Install in 10 Seconds
 
-### 1. One-Line Install with `curl` (macOS & Linux — Recommended)
+### 1. Homebrew (macOS & Linux — Easiest)
+```bash
+brew install pouyapanahandeh/tap/dara
+```
+
+### 2. One-Line Install with `curl` (macOS & Linux)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pouyapanahandeh/dara/main/installers/install.sh | bash
 ```
+- **Linux (`x86_64` / `arm64`)**: Downloads the prebuilt `v0.1.0` binary from GitHub Releases and verifies its SHA-256 against `checksums.sha256` (no compiler needed).
+- **macOS**: Compiles cleanly from source in ~5s using Xcode Command Line Tools (or use Homebrew above).
 
 Want to also hook Dara into your existing **Zsh**, **Bash**, or **Fish** shell (automatically backs up your rc file first)?
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pouyapanahandeh/dara/main/installers/install.sh | bash -s -- --shell zsh
 ```
 
-### 2. One-Line Install with `wget`
+### 3. One-Line Install with `wget`
 ```bash
 wget -qO- https://raw.githubusercontent.com/pouyapanahandeh/dara/main/installers/install.sh | bash
-```
-
-### 3. Install with Homebrew (macOS & Linux)
-```bash
-brew tap pouyapanahandeh/dara https://github.com/pouyapanahandeh/dara.git
-brew install --HEAD pouyapanahandeh/dara/dara
 ```
 
 ### 4. Build from Source (Offline-Friendly)
@@ -41,7 +43,12 @@ cd dara
 ./installers/install.sh
 ```
 
-> **PATH Note:** `install.sh` installs to `~/.local/bin/dara` by default. If `dara` isn't found in a new terminal, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile (or install system-wide with `--prefix /usr/local`).
+> **Verify Release Provenance (Optional):** Every release includes SHA-256 checksums, an SPDX 2.3 SBOM (`sbom.spdx.json`), and SLSA attestations:
+> ```bash
+> gh attestation verify dara-linux-x86_64.tar.gz --repo pouyapanahandeh/dara
+> ```
+>
+> **PATH Note:** `install.sh` installs to `~/.local/bin/dara` by default. If `dara` isn't found in a new terminal, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile (or pass `--prefix /usr/local`).
 
 ---
 
