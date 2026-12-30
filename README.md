@@ -91,6 +91,8 @@ make bench    # Benchmark cold prompt render latency
 ---
 
 ## Documentation
+- [Enterprise & Corporate Deployment Guide (MDM, OS Sandbox, SIEM Audit)](docs/ENTERPRISE.md)
+- [Security Policy & Threat Model](SECURITY.md)
 - [Security Architecture & Hardening (`DARA-01` – `DARA-14`)](docs/SECURITY.md)
 - [Module & Theme SDK Guide](docs/MODULE_SDK.md)
 - [AI Agent Protocol & JSON Schemas](docs/AGENT_PROTOCOL.md)

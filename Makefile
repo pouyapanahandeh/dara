@@ -1,9 +1,11 @@
 CXX ?= clang++
-CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Isrc
+HARDEN_FLAGS := -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fno-strict-overflow -Wformat=2 -Wformat-security
+CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra $(HARDEN_FLAGS) -Isrc
 LDFLAGS ?= -lsqlite3
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Linux)
-  LDFLAGS += -lutil -lpthread
+  CXXFLAGS += -fPIE
+  LDFLAGS += -pie -Wl,-z,relro,-Wl,-z,now -lutil -lpthread
 endif
 
 PREFIX ?= $(HOME)/.local
@@ -16,8 +18,11 @@ SRCS := \
 	src/common/toml.cpp \
 	src/core/config.cpp \
 	src/core/context.cpp \
+	src/core/policy.cpp \
 	src/prompt/prompt.cpp \
 	src/security/security.cpp \
+	src/security/sandbox.cpp \
+	src/security/audit.cpp \
 	src/history/history.cpp \
 	src/modules/modules.cpp \
 	src/adapters/adapters.cpp \
@@ -26,7 +31,7 @@ SRCS := \
 OBJS := $(SRCS:src/%.cpp=build/obj/%.o)
 TARGET := build/dara
 
-.PHONY: all clean test bench install uninstall
+.PHONY: all clean test test-asan bench install uninstall
 
 all: $(TARGET)
 
@@ -41,6 +46,10 @@ build/obj/%.o: src/%.cpp
 
 test: $(TARGET)
 	@bash tests/run_tests.sh "$(CURDIR)/$(TARGET)"
+
+test-asan: clean
+	$(MAKE) CXX=$(CXX) CXXFLAGS="-std=c++20 -O1 -g -Wall -Wextra -Isrc -fsanitize=address,undefined -fno-omit-frame-pointer" LDFLAGS="-fsanitize=address,undefined -lsqlite3 $(if $(filter Linux,$(UNAME_S)),-lutil -lpthread,)" all
+	@ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" bash tests/run_tests.sh "$(CURDIR)/$(TARGET)"
 
 bench: $(TARGET)
 	@echo "Benchmarking 20 cold prompt renders..."

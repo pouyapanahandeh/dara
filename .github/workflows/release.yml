@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-artifacts:
@@ -22,13 +24,16 @@ jobs:
           - os: ubuntu-latest
             target: linux-x86_64
             cxx: g++
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            cxx: clang++
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y g++ libsqlite3-dev zsh
+        run: sudo apt-get update && sudo apt-get install -y g++ clang libsqlite3-dev zsh
 
       - name: Build & test
         run: |
@@ -51,16 +56,43 @@ jobs:
     needs: build-artifacts
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
+      - name: Generate SHA-256 checksums and SPDX SBOM
         run: |
           cd dist
           sha256sum dara-*.tar.gz > checksums.sha256
           cat checksums.sha256
+          python3 -c '
+          import json, os, time
+          sbom = {
+            "spdxVersion": "SPDX-2.3",
+            "dataLicense": "CC0-1.0",
+            "SPDXID": "SPDXRef-DOCUMENT",
+            "name": "dara-" + os.environ.get("GITHUB_REF_NAME", "dev"),
+            "documentNamespace": "https://github.com/pouyapanahandeh/dara/spdx/" + os.environ.get("GITHUB_REF_NAME", "dev"),
+            "creationInfo": {"created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "creators": ["Tool: dara-release-workflow"]},
+            "packages": [
+              {"name": "dara", "SPDXID": "SPDXRef-dara", "versionInfo": os.environ.get("GITHUB_REF_NAME", "0.1.0"), "downloadLocation": "https://github.com/pouyapanahandeh/dara", "licenseConcluded": "MIT"},
+              {"name": "sqlite3", "SPDXID": "SPDXRef-sqlite3", "versionInfo": "system", "downloadLocation": "https://sqlite.org", "licenseConcluded": "blessing"}
+            ]
+          }
+          with open("sbom.spdx.json", "w") as f:
+            json.dump(sbom, f, indent=2)
+          '
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/dara-*.tar.gz
+            dist/checksums.sha256
+            dist/sbom.spdx.json
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -69,3 +101,4 @@ jobs:
           files: |
             dist/dara-*.tar.gz
             dist/checksums.sha256
+            dist/sbom.spdx.json

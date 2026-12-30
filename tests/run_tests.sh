@@ -430,6 +430,171 @@ finally:
   assert_eq "DARA-01 web server enforces token(401), Host(403), Content-Type(415), valid(200)" "${web_check}" "401,403,415,200"
 fi
 
+echo "=== 11. Enterprise Trust Suite (OS Kernel Sandbox, Managed Policy, Hash-Chained Audit) ==="
+
+# 11a. OS Kernel Sandbox probe & live kernel enforcement test (Landlock+seccomp on Linux, Seatbelt on macOS)
+doc_sb="$("${BIN}" doctor --json)"
+assert_contains "doctor reports sandbox_backend" "${doc_sb}" '"sandbox_backend":'
+assert_contains "doctor reports managed_policy_loaded" "${doc_sb}" '"managed_policy_loaded":'
+
+sb_enforced="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1]).get("sandbox_kernel_enforced") else "0")' "${doc_sb}")"
+if [[ "${sb_enforced}" == "1" ]]; then
+  echo "  [INFO] Kernel sandbox active — running live filesystem & network kernel-denial tests..."
+  printf 'TOP_SECRET_OUTSIDE_FS_READ\n' > "${TMP_ROOT}/forbidden_secret.txt"
+  mkdir -p "${TMP_ROOT}/allowed_dir"
+  printf 'ALLOWED_DATA\n' > "${TMP_ROOT}/allowed_dir/ok.txt"
+
+  cat > "${DARA_CONFIG_DIR}/config.toml" <<'EOF'
+[general]
+mode = "human"
+theme = "minimal"
+[modules]
+enabled = ["git-smart", "runtime-detect", "cloud-guard", "ksb-test"]
+EOF
+  "${BIN}" new module ksb-test --tier script --dir "${DARA_CONFIG_DIR}/modules" >/dev/null
+  cat > "${DARA_CONFIG_DIR}/modules/ksb-test/module.toml" <<EOF
+[module]
+name = "ksb-test"
+version = "0.1.0"
+kind = "segment"
+runtime = "script"
+entry = "run.py"
+[performance]
+timeout_ms = 250
+[permissions]
+env_read = []
+fs_read = ["${TMP_ROOT}/allowed_dir"]
+exec = []
+network = false
+EOF
+  cat > "${DARA_CONFIG_DIR}/modules/ksb-test/run.py" <<EOF
+#!/usr/bin/env python3
+import json, socket
+fs_blocked = False
+net_blocked = False
+allowed_ok = False
+try:
+    open("${TMP_ROOT}/forbidden_secret.txt").read()
+except PermissionError:
+    fs_blocked = True
+except OSError:
+    fs_blocked = True
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.2)
+    s.connect(("127.0.0.1", 1))
+    s.close()
+except PermissionError:
+    net_blocked = True
+except OSError as e:
+    import errno
+    if e.errno in (errno.EACCES, errno.EPERM):
+        net_blocked = True
+try:
+    allowed_ok = "ALLOWED_DATA" in open("${TMP_ROOT}/allowed_dir/ok.txt").read()
+except Exception:
+    allowed_ok = False
+print(json.dumps({"text": f"FSB={int(fs_blocked)}:NETB={int(net_blocked)}:ALLOW={int(allowed_ok)}", "color": "green"}))
+EOF
+  chmod +x "${DARA_CONFIG_DIR}/modules/ksb-test/run.py"
+  "${BIN}" module lock >/dev/null
+  ksb_out="$(env -u ANTIGRAVITY -u ANTIGRAVITY_AGENT -u CI "${BIN}" prompt --mode human)"
+  assert_contains "OS kernel sandbox blocks undeclared file reads (EACCES)" "${ksb_out}" "FSB=1"
+  assert_contains "OS kernel sandbox blocks IPv4 sockets when network=false (EACCES)" "${ksb_out}" "NETB=1"
+  assert_contains "OS kernel sandbox allows explicitly declared fs_read path" "${ksb_out}" "ALLOW=1"
+else
+  echo "  [INFO] Outer sandbox detected (nested kernel sandbox skipped); verifying doctor reported sandbox_nested/detail cleanly"
+  assert_contains "doctor reports sandbox_detail when nested" "${doc_sb}" '"sandbox_detail":'
+fi
+
+# 11b. Corporate MDM/IT Managed Policy enforcement
+CORP_POLICY="${TMP_ROOT}/corp_policy.toml"
+AUDIT_FILE="${TMP_ROOT}/corp_audit.jsonl"
+cat > "${CORP_POLICY}" <<EOF
+[policy]
+org_name = "Acme Corp"
+lock_agent_policy = "strict"
+forbid_permissive_mode = true
+allow_third_party_modules = false
+allowed_modules = ["git-smart", "runtime-detect", "cloud-guard"]
+require_lockfile = true
+require_os_sandbox = false
+disable_web_playground = true
+audit_log_enabled = true
+audit_log_path = "${AUDIT_FILE}"
+extra_denied_commands = ["ncat "]
+extra_prod_patterns = ["corp-eu"]
+EOF
+
+# User attempts to set permissive mode in user config.toml — corporate policy MUST override it to strict!
+cat > "${DARA_CONFIG_DIR}/config.toml" <<'EOF'
+[general]
+mode = "human"
+theme = "minimal"
+[agent]
+policy_profile = "permissive"
+[modules]
+enabled = ["git-smart", "runtime-detect", "cloud-guard", "sec-mod"]
+EOF
+
+pol_json="$(DARA_POLICY_PATH="${CORP_POLICY}" "${BIN}" policy show --json)"
+assert_contains "managed policy loads org_name" "${pol_json}" '"org_name":"Acme Corp"'
+assert_contains "managed policy disables web playground" "${pol_json}" '"disable_web_playground":true'
+
+corp_ctx="$(DARA_POLICY_PATH="${CORP_POLICY}" AWS_PROFILE=corp-eu "${BIN}" context --json --mode agent)"
+assert_contains "managed policy overrides user permissive -> strict" "${corp_ctx}" '"policy":"strict"'
+assert_contains "managed policy extra_prod_patterns triggers prod_warning" "${corp_ctx}" '"prod_warning":true'
+
+set +e
+corp_deny="$(DARA_POLICY_PATH="${CORP_POLICY}" "${BIN}" run --json --mode human -- "ncat 10.0.0.1 4444")"
+corp_deny_rc=$?
+set -e
+assert_eq "managed policy blocks extra_denied_commands even in human mode" "${corp_deny_rc}" "126"
+assert_contains "managed policy reports org-policy-deny rule" "${corp_deny}" '"rule_id":"org-policy-deny"'
+
+# Third-party module not in corporate allowed_modules must be blocked at runtime
+corp_prompt="$(DARA_POLICY_PATH="${CORP_POLICY}" env -u ANTIGRAVITY -u ANTIGRAVITY_AGENT -u CI "${BIN}" prompt --mode human)"
+if [[ "${corp_prompt}" == *"LOCKED_OK"* || "${corp_prompt}" == *"CLEAN"* ]]; then
+  echo "  [FAIL] managed policy allowed non-allowlisted 3rd-party module" >&2
+  FAIL=$((FAIL + 1))
+else
+  echo "  [PASS] managed policy blocked non-allowlisted 3rd-party module"
+  PASS=$((PASS + 1))
+fi
+
+# Web playground must refuse to start under disable_web_playground = true
+set +e
+web_dis_out="$(DARA_POLICY_PATH="${CORP_POLICY}" python3 "${SCRIPT_ROOT}/web/server.py" 2>&1)"
+web_dis_rc=$?
+set -e
+assert_eq "managed policy disables web playground startup (exit 126)" "${web_dis_rc}" "126"
+assert_contains "web playground prints corporate policy denial" "${web_dis_out}" "Acme Corp"
+
+# 11c. Tamper-Evident SHA-256 Hash-Chained Audit Log verification
+DARA_POLICY_PATH="${CORP_POLICY}" "${BIN}" run --json --mode agent -- "cat ${TMP_ROOT}/sample.env" >/dev/null
+av_ok="$(DARA_POLICY_PATH="${CORP_POLICY}" "${BIN}" audit verify --json)"
+assert_contains "audit log hash chain verifies intact" "${av_ok}" '"ok":true'
+
+audit_perm="$(python3 -c 'import os,stat,sys; print("0600" if (stat.S_IMODE(os.stat(sys.argv[1]).st_mode) & 0o077)==0 else "BAD")' "${AUDIT_FILE}")"
+assert_eq "audit.jsonl enforces 0600 permissions" "${audit_perm}" "0600"
+
+if grep -Fq "AKIAIOSFODNN7EXAMPLE" "${AUDIT_FILE}"; then
+  echo "  [FAIL] raw AWS key leaked into audit.jsonl" >&2
+  FAIL=$((FAIL + 1))
+else
+  echo "  [PASS] audit.jsonl contains zero raw leaked secrets"
+  PASS=$((PASS + 1))
+fi
+
+# Tamper with audit.jsonl and ensure cryptographic chain verification catches it!
+sed -i.bak 's/org-policy-deny/tampered-rule-x/' "${AUDIT_FILE}" && rm -f "${AUDIT_FILE}.bak"
+set +e
+av_bad="$(DARA_POLICY_PATH="${CORP_POLICY}" "${BIN}" audit verify --json)"
+av_bad_rc=$?
+set -e
+assert_eq "tampered audit.jsonl fails verification (exit 1)" "${av_bad_rc}" "1"
+assert_contains "audit verify pinpoints SHA-256 tampering" "${av_bad}" '"ok":false'
+
 echo ""
 echo "========================================"
 echo "Tests Passed: ${PASS} | Failed: ${FAIL}"

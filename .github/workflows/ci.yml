@@ -26,11 +26,23 @@ jobs:
       - name: Install compiler and test dependencies
         run: sudo apt-get update && sudo apt-get install -y ${{ matrix.pkg }} libsqlite3-dev zsh
 
-      - name: Build Dara (${{ matrix.cxx }})
+      - name: Build Dara with security hardening flags (${{ matrix.cxx }})
         run: make CXX=${{ matrix.cxx }}
 
-      - name: Run full 83-check test & security regression suite
+      - name: Run full test, OS-sandbox, and security regression suite
         run: make test
 
       - name: Benchmark cold prompt latency
         run: make bench
+
+  sanitizers:
+    name: Memory Safety (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install clang and dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libsqlite3-dev zsh
+
+      - name: Build and run full test suite under ASan + UBSan
+        run: make CXX=clang++ test-asan
