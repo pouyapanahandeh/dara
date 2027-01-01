@@ -4,11 +4,54 @@
 #include <climits>
 #include <future>
 #include <sstream>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace dara {
 
 namespace {
+
+// DARA-17: Verify repository ownership and reject .git/config files containing executable
+// drivers/hooks (filter.*.clean/smudge/process, diff.*.textconv, fsmonitor, sshCommand, include, etc.)
+bool is_git_repo_safe_for_subprocess(const std::string& repo_root, const std::string& git_dir) {
+    struct stat st_root {};
+    struct stat st_git {};
+    if (stat(repo_root.c_str(), &st_root) != 0 || stat(git_dir.c_str(), &st_git) != 0) {
+        return false;
+    }
+    uid_t me = getuid();
+    if (st_root.st_uid != me || st_git.st_uid != me) {
+        return false;
+    }
+
+    auto cfg_txt = read_file_text(git_dir + "/config");
+    if (!cfg_txt) return true; // no config file -> safe
+
+    std::istringstream iss(*cfg_txt);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string low = to_lower(trim(line));
+        if (low.empty() || low[0] == '#' || low[0] == ';') continue;
+        if (starts_with(low, "[filter ") || starts_with(low, "[filter\"") ||
+            starts_with(low, "[diff ") || starts_with(low, "[diff\"") ||
+            starts_with(low, "[include") || starts_with(low, "[alias") ||
+            starts_with(low, "[credential")) {
+            return false;
+        }
+        auto eq = low.find('=');
+        if (eq != std::string::npos) {
+            std::string key = trim(low.substr(0, eq));
+            if (key == "clean" || key == "smudge" || key == "process" ||
+                key == "textconv" || key == "external" || key == "fsmonitor" ||
+                key == "hookspath" || key == "sshcommand" || key == "pager" ||
+                key == "editor" || key == "askpass" || key == "helper" ||
+                key == "command") {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 std::string find_git_dir(const std::string& start_dir, std::string& out_root) {
     std::string cur = start_dir;
@@ -62,12 +105,26 @@ GitInfo collect_git(const std::string& cwd, int timeout_ms, bool include_status)
         }
     }
 
-    if (include_status && timeout_ms > 0) {
-        // DARA-03: Disable core.fsmonitor and hooks so untrusted .git/config cannot execute code on prompt render
+    if (include_status && timeout_ms > 0 && is_git_repo_safe_for_subprocess(g.root, git_dir)) {
+        // DARA-03 / DARA-17: Only run git status in owner-verified repos with zero executable
+        // .git/config hooks/filters, and scrub external git config files.
+        std::vector<std::string> git_env = {
+            "PATH=" + get_env_str("PATH", "/usr/bin:/bin:/usr/local/bin"),
+            "HOME=" + home_dir(),
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_OPTIONAL_LOCKS=0"
+        };
         auto r = exec_capture(
-            {"git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            {"git",
+             "-c", "core.fsmonitor=false",
+             "-c", "core.hooksPath=/dev/null",
+             "-c", "core.untrackedCache=false",
+             "-c", "core.autocrlf=false",
              "-C", g.root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-uno"},
-            timeout_ms
+            timeout_ms,
+            "",
+            git_env
         );
         if (r.exit_code == 0 && !r.timed_out) {
             std::istringstream iss(r.stdout_str);

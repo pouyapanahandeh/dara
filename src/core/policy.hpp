@@ -8,6 +8,8 @@ namespace dara {
 struct ManagedPolicy {
     bool loaded = false;
     bool system_managed = false; // true if loaded from root-owned /etc/dara or /Library/Application Support/Dara
+    bool fail_closed_active = false;
+    std::string fail_closed_error;
     std::string source_path;
     std::string org_name;
 
@@ -21,6 +23,7 @@ struct ManagedPolicy {
 
     bool audit_log_enabled = false;
     std::string audit_log_path;
+    std::string audit_hmac_key_path;         // DARA-23: optional external/root-owned HMAC key file
 
     std::vector<std::string> extra_denied_commands;
     std::vector<std::string> extra_prod_patterns;

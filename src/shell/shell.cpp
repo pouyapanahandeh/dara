@@ -45,8 +45,11 @@ bool is_protected_agent_env_key(const std::string& key) {
     return starts_with(u, "antigravity") || starts_with(u, "claude") ||
            starts_with(u, "cursor") || starts_with(u, "codex") ||
            starts_with(u, "windsurf") || starts_with(u, "dara_") ||
+           starts_with(u, "xdg_") || u == "home" ||
            u == "aider" || u == "openhands" || u == "agent_mode" ||
-           u == "ai_agent" || u == "ci" || u == "github_actions";
+           u == "ai_agent" || u == "ci" || u == "github_actions" ||
+           u == "gitlab_ci" || u == "buildkite" || u == "jenkins_url" ||
+           u == "circleci";
 }
 
 class RawTerminalGuard {

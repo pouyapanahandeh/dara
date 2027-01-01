@@ -27,10 +27,15 @@ std::string get_env_str(const std::string& key, const std::string& def = "");
 bool has_env(const std::string& key);
 
 std::string home_dir();
+std::string real_home_dir();
 std::string config_dir();
 std::string data_dir();
 std::string cache_dir();
+std::string binary_path();
 std::string binary_dir();
+void set_system_managed_lock(bool locked);
+bool is_system_managed_locked();
+bool is_root_owned_immutable_path(const std::string& path);
 
 bool file_exists(const std::string& path);
 bool dir_exists(const std::string& path);
@@ -44,8 +49,9 @@ int64_t now_unix_sec();
 std::string format_time_hhmm();
 std::string format_duration_ms(int64_t ms);
 
-// Pure C++ SHA-256 (zero external OpenSSL dependency)
+// Pure C++ SHA-256 & HMAC-SHA256 (zero external OpenSSL dependency)
 std::string sha256_hex(const std::string& data);
+std::string hmac_sha256_hex(const std::string& key, const std::string& data);
 std::optional<std::string> sha256_file(const std::string& path);
 
 // Fast bounded command execution with hard timeout (ms) and optional scrubbed env
