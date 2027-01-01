@@ -24,6 +24,7 @@ struct AuditEvent {
 
 struct AuditVerifyResult {
     bool ok = true;
+    bool keyed = false;
     int64_t total_entries = 0;
     int64_t broken_at_seq = 0;
     std::string path;
@@ -31,6 +32,7 @@ struct AuditVerifyResult {
 };
 
 std::string resolve_audit_log_path(const Config& cfg);
+std::string load_audit_hmac_key(const Config& cfg);
 bool append_audit_event(
     const Config& cfg,
     const std::string& mode,
@@ -40,7 +42,7 @@ bool append_audit_event(
     const std::string& summary
 );
 
-AuditVerifyResult verify_audit_log(const std::string& path);
+AuditVerifyResult verify_audit_log(const std::string& path, const std::string& hmac_key = "");
 std::vector<AuditEvent> read_audit_tail(const std::string& path, int limit = 20);
 std::string audit_verify_to_json(const AuditVerifyResult& r);
 std::string audit_events_to_json(const std::vector<AuditEvent>& events);

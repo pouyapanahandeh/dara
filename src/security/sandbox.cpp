@@ -41,12 +41,14 @@ namespace {
 
 std::vector<std::string> resolve_declared_read_paths(const SandboxPolicy& p) {
     std::vector<std::string> out;
+    std::string h = home_dir();
+    try { h = std::filesystem::weakly_canonical(h).string(); } catch (...) {}
+    while (h.size() > 1 && h.back() == '/') h.pop_back();
+
     for (const auto& raw : p.fs_read) {
         if (raw.empty() || raw == "*" || raw == "/" || raw == "/*" ||
             raw == "~" || raw == "~/" || raw == "~/*" ||
-            raw.find("..") != std::string::npos ||
-            raw.find(".ssh") != std::string::npos ||
-            raw.find(".aws") != std::string::npos) {
+            raw.find("..") != std::string::npos) {
             continue;
         }
         std::string expanded = expand_home(raw);
@@ -55,12 +57,28 @@ std::vector<std::string> resolve_declared_read_paths(const SandboxPolicy& p) {
         }
         while (ends_with(expanded, "/*") || ends_with(expanded, "/**")) {
             auto sl = expanded.find_last_of('/');
-            if (sl == std::string::npos || sl == 0) break;
+            if (sl == std::string::npos || sl == 0) { expanded.clear(); break; }
             expanded = expanded.substr(0, sl);
         }
+        if (expanded.empty()) continue;
         try {
             std::string canon = std::filesystem::weakly_canonical(expanded).string();
-            if (!canon.empty() && canon != "/") out.push_back(canon);
+            while (canon.size() > 1 && canon.back() == '/') canon.pop_back();
+            if (canon.empty() || canon == "/") continue;
+            // DARA-20: Never allow $HOME or any ancestor of $HOME (/Users, /home)
+            if (!h.empty() && (canon == h || starts_with(h, canon + "/"))) continue;
+            std::string low = to_lower(canon);
+            if (low == "/etc" || starts_with(low, "/etc/") ||
+                low == "/users" || low == "/home" || low == "/root" ||
+                low.find("/.ssh") != std::string::npos || low.find("/.aws") != std::string::npos ||
+                low.find("/.gnupg") != std::string::npos || low.find("/.kube") != std::string::npos ||
+                low.find("/.docker") != std::string::npos || low.find("/.netrc") != std::string::npos ||
+                low.find("/.config") != std::string::npos ||
+                low.find("/library/keychains") != std::string::npos ||
+                low.find("/library/application support") != std::string::npos) {
+                continue;
+            }
+            out.push_back(canon);
         } catch (...) {
         }
     }
@@ -87,9 +105,67 @@ std::string build_macos_sbpl(const SandboxPolicy& policy, const std::vector<std:
       << "(allow process-info*)\n"
       << "(allow signal (target self))\n"
       << "(allow sysctl-read)\n"
-      << "(allow mach-lookup)\n"
-      << "(allow file-read-metadata)\n"
       << "(allow file-map-executable)\n";
+
+    // DARA-21: Minimal Mach service allowlist (blocks clipboard com.apple.pasteboard.1 & arbitrary launchd IPC)
+    o << "(allow mach-lookup\n"
+      << "  (global-name \"com.apple.system.logger\")\n"
+      << "  (global-name \"com.apple.system.notification_center\")\n"
+      << "  (global-name \"com.apple.system.opendirectoryd.libinfo\")\n"
+      << "  (global-name \"com.apple.CoreServices.coreservicesd\")\n";
+    if (policy.allow_network) {
+        o << "  (global-name \"com.apple.TrustEvaluationAgent\")\n"
+          << "  (global-name \"com.apple.SystemConfiguration.configd\")\n"
+          << "  (global-name \"com.apple.networkd\")\n";
+    }
+    o << ")\n";
+
+    // DARA-21: Scoped file-read-metadata (only system runtimes, module dir, declared read paths, and exact ancestor traversal)
+    o << "(allow file-read-metadata\n"
+      << "  (literal \"/\")\n"
+      << "  (literal \"/dev\")\n"
+      << "  (literal \"/private\")\n"
+      << "  (literal \"/private/var\")\n"
+      << "  (literal \"/var\")\n"
+      << "  (literal \"/tmp\")\n"
+      << "  (literal \"/private/tmp\")\n"
+      << "  (literal \"/Library\")\n"
+      << "  (literal \"/Library/Developer\")\n"
+      << "  (literal \"/Applications\")\n"
+      << "  (literal \"/usr/local\")\n"
+      << "  (subpath \"/usr\")\n"
+      << "  (subpath \"/bin\")\n"
+      << "  (subpath \"/System\")\n"
+      << "  (subpath \"/Library/Frameworks\")\n"
+      << "  (subpath \"/Library/Developer/CommandLineTools\")\n"
+      << "  (subpath \"/Library/Apple\")\n"
+      << "  (subpath \"/Applications/Xcode.app/Contents/Developer\")\n"
+      << "  (subpath \"/private/var/db\")\n"
+      << "  (subpath \"/opt/homebrew\")\n";
+
+    auto emit_ancestors = [&](const std::string& p) {
+        std::string cur = p;
+        while (true) {
+            auto sl = cur.find_last_of('/');
+            if (sl == std::string::npos || sl == 0) break;
+            cur = cur.substr(0, sl);
+            o << "  (literal \"" << sbpl_escape(cur) << "\")\n";
+        }
+    };
+
+    std::string canon_mdir;
+    if (!policy.module_dir.empty()) {
+        try { canon_mdir = std::filesystem::weakly_canonical(policy.module_dir).string(); }
+        catch (...) { canon_mdir = policy.module_dir; }
+        emit_ancestors(canon_mdir);
+        o << "  (subpath \"" << sbpl_escape(canon_mdir) << "\")\n";
+    }
+    for (const auto& p : read_paths) {
+        emit_ancestors(p);
+        if (dir_exists(p)) o << "  (subpath \"" << sbpl_escape(p) << "\")\n";
+        else o << "  (literal \"" << sbpl_escape(p) << "\")\n";
+    }
+    o << ")\n";
 
     o << "(allow file-read*\n"
       << "  (literal \"/\")\n"
@@ -110,13 +186,8 @@ std::string build_macos_sbpl(const SandboxPolicy& policy, const std::vector<std:
       << "  (subpath \"/opt/homebrew/Cellar\")\n"
       << "  (subpath \"/usr/local/Cellar\")\n";
 
-    if (!policy.module_dir.empty()) {
-        try {
-            std::string mdir = std::filesystem::weakly_canonical(policy.module_dir).string();
-            o << "  (subpath \"" << sbpl_escape(mdir) << "\")\n";
-        } catch (...) {
-            o << "  (subpath \"" << sbpl_escape(policy.module_dir) << "\")\n";
-        }
+    if (!canon_mdir.empty()) {
+        o << "  (subpath \"" << sbpl_escape(canon_mdir) << "\")\n";
     }
 
     for (const auto& p : read_paths) {
@@ -249,24 +320,59 @@ static bool apply_linux_landlock(const PreparedSandbox& prepared) {
 #endif
 
 #ifdef DARA_HAS_SECCOMP
-static bool apply_linux_seccomp_no_network() {
+// DARA-21: Verify AUDIT_ARCH (blocks x32/compat int 0x80 bypass), deny io_uring_setup unconditionally,
+// and when allow_network == false block AF_INET, AF_INET6, AF_PACKET, and AF_UNIX (e.g. docker.sock).
+static bool apply_linux_seccomp(bool allow_network) {
+    uint32_t arch_offset = static_cast<uint32_t>(offsetof(struct seccomp_data, arch));
     uint32_t nr_offset = static_cast<uint32_t>(offsetof(struct seccomp_data, nr));
     uint32_t arg0_offset = static_cast<uint32_t>(offsetof(struct seccomp_data, args[0]));
     uint32_t deny_eacces = SECCOMP_RET_ERRNO | (EACCES & SECCOMP_RET_DATA);
 
-    struct sock_filter filter[] = {
-        /* [0] */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, nr_offset),
-        /* [1] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(__NR_socket), 0, 4), // != socket -> [6] ALLOW
-        /* [2] */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg0_offset),
-        /* [3] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 3, 0),   // -> [7] DENY
-        /* [4] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 2, 0),  // -> [7] DENY
-        /* [5] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_PACKET, 1, 0), // -> [7] DENY
-        /* [6] */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        /* [7] */ BPF_STMT(BPF_RET | BPF_K, deny_eacces),
-    };
+#if defined(__x86_64__)
+    constexpr uint32_t EXPECTED_ARCH = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+    constexpr uint32_t EXPECTED_ARCH = AUDIT_ARCH_AARCH64;
+#else
+    return false;
+#endif
+
+    // Fixed-size stack buffer (zero heap allocations after fork!)
+    struct sock_filter filter[24];
+    unsigned short idx = 0;
+
+    // [0] Load arch; if mismatch -> DENY
+    filter[idx++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arch_offset);
+    filter[idx++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, EXPECTED_ARCH, 1, 0);
+    filter[idx++] = BPF_STMT(BPF_RET | BPF_K, deny_eacces);
+
+    // Load syscall number
+    filter[idx++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, nr_offset);
+
+#ifdef __NR_io_uring_setup
+    filter[idx++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(__NR_io_uring_setup), 0, 1);
+    filter[idx++] = BPF_STMT(BPF_RET | BPF_K, deny_eacces);
+#endif
+
+#ifdef __NR_socketcall
+    filter[idx++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(__NR_socketcall), 0, 1);
+    filter[idx++] = BPF_STMT(BPF_RET | BPF_K, deny_eacces);
+#endif
+
+    if (!allow_network) {
+        // If nr != __NR_socket -> jump 5 instructions ahead to ALLOW
+        filter[idx++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(__NR_socket), 0, 5);
+        filter[idx++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg0_offset);
+        filter[idx++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 4, 0);
+        filter[idx++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 3, 0);
+        filter[idx++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_PACKET, 2, 0);
+        filter[idx++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0);
+    }
+
+    filter[idx++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    filter[idx++] = BPF_STMT(BPF_RET | BPF_K, deny_eacces);
 
     struct sock_fprog prog {};
-    prog.len = static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0]));
+    prog.len = idx;
     prog.filter = filter;
 
     return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
@@ -322,13 +428,11 @@ bool apply_prepared_os_sandbox(const PreparedSandbox& prepared) {
 #ifdef DARA_HAS_LANDLOCK
     ll_ok = apply_linux_landlock(prepared);
 #endif
-    if (!prepared.allow_network) {
 #ifdef DARA_HAS_SECCOMP
-        sc_ok = apply_linux_seccomp_no_network();
+    sc_ok = apply_linux_seccomp(prepared.allow_network);
 #else
-        sc_ok = false;
+    sc_ok = false;
 #endif
-    }
     if (ll_ok && sc_ok) return true;
     return !prepared.fail_closed;
 #else

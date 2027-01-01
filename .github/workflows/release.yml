@@ -6,9 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   build-artifacts:
@@ -27,12 +25,12 @@ jobs:
             pkg: clang
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install build and test dependencies
         run: sudo apt-get update && sudo apt-get install -y ${{ matrix.pkg }} libsqlite3-dev zsh
 
-      - name: Build & run full 102-check test suite
+      - name: Build & run full test suite
         run: |
           make CXX=${{ matrix.cxx }}
           make test
@@ -44,7 +42,7 @@ jobs:
           cp -R builtins dist/pkg/builtins
           tar -czf "dist/dara-${{ matrix.target }}.tar.gz" -C dist/pkg dara builtins
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dara-${{ matrix.target }}
           path: dist/dara-${{ matrix.target }}.tar.gz
@@ -52,10 +50,14 @@ jobs:
   publish-release:
     needs: build-artifacts
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -85,7 +87,7 @@ jobs:
           '
 
       - name: Attest SLSA build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/dara-*.tar.gz
@@ -93,7 +95,7 @@ jobs:
             dist/sbom.spdx.json
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |

@@ -9,9 +9,10 @@ import secrets
 import subprocess
 import sys
 import time
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 BIN_PATH = ROOT_DIR / "build" / "dara"
@@ -154,7 +155,18 @@ class DaraHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    # DARA-01: Defend against DNS rebinding, cross-site fetch, CSRF, and Content-Type smuggling
+    def _has_valid_session_cookie(self) -> bool:
+        raw_cookie = self.headers.get("Cookie") or ""
+        if not raw_cookie:
+            return False
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return False
+        morsel = jar.get("dara_session")
+        return bool(morsel and secrets.compare_digest(morsel.value, SERVER_TOKEN))
+
     def _verify_request_security(self, require_token: bool, require_json_post: bool) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
         if host not in ALLOWED_HOSTS:
@@ -196,6 +208,26 @@ class DaraHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
             if not self._verify_request_security(require_token=False, require_json_post=False):
+                return
+            # DARA-26: Never leak SERVER_TOKEN to unauthenticated local users on GET /!
+            # Require either the one-time launch URL (?token=...) -> sets HttpOnly SameSite=Strict cookie,
+            # a valid dara_session cookie, or X-Dara-Token header.
+            qs = parse_qs(parsed.query)
+            q_tok = (qs.get("token") or [""])[0]
+            h_tok = self.headers.get("X-Dara-Token") or ""
+            if q_tok and secrets.compare_digest(q_tok, SERVER_TOKEN):
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Set-Cookie", f"dara_session={SERVER_TOKEN}; HttpOnly; SameSite=Strict; Path=/")
+                self._send_security_headers()
+                self.end_headers()
+                return
+            authed = self._has_valid_session_cookie() or (bool(h_tok) and secrets.compare_digest(h_tok, SERVER_TOKEN))
+            if not authed:
+                self._send_json(
+                    {"error": "Unauthorized: open the tokenized launch URL printed in your terminal"},
+                    status=401,
+                )
                 return
             html_str = (WEB_DIR / "index.html").read_text(encoding="utf-8")
             token_tag = f'<script>window.__DARA_TOKEN__ = {json.dumps(SERVER_TOKEN)};</script></head>'
@@ -387,7 +419,7 @@ def main():
         pass
     ensure_initialized()
     server = ThreadingHTTPServer(("127.0.0.1", PORT), DaraHandler)
-    print(f"Dara Web Terminal running at http://127.0.0.1:{PORT}", flush=True)
+    print(f"Dara Web Terminal running at http://127.0.0.1:{PORT}/?token={SERVER_TOKEN}", flush=True)
     server.serve_forever()
 
 

@@ -176,22 +176,40 @@ int main(int argc, char** argv) {
         return (res.action == GuardAction::Allow) ? 0 : 126;
     }
 
-    if (cmd == "run") {
-        std::string mode = get_flag(args, "--mode");
-        // DARA-06: Prevent an agent-latched process from bypassing policy via `dara run --mode human`
-        if (is_agent_env_latched() && (to_lower(mode) == "human" || to_lower(mode) == "hybrid")) {
+    if (cmd == "run" || cmd == "-c") {
+        std::string mode = (cmd == "-c") ? "" : get_flag(args, "--mode");
+        // DARA-06 / DARA-15: Prevent an agent-latched process from bypassing policy via `--mode human` or `DARA_MODE=human`
+        bool downgrade_attempt = is_agent_env_latched() &&
+            ((to_lower(mode) == "human" || to_lower(mode) == "hybrid") ||
+             to_lower(get_env_str("DARA_MODE")) == "human" ||
+             to_lower(get_env_str("DARA_MODE")) == "hybrid");
+        if (downgrade_attempt) {
             mode = "agent";
         }
-        bool as_json = has_flag(args, "--json");
+        bool as_json = (cmd != "-c") && has_flag(args, "--json");
         int timeout_ms = 30000;
-        try { timeout_ms = std::stoi(get_flag(args, "--timeout-ms", "30000")); } catch (...) {}
-        std::string target = join_after_dashdash(args, 1);
+        if (cmd != "-c") {
+            try { timeout_ms = std::stoi(get_flag(args, "--timeout-ms", "30000")); } catch (...) {}
+        }
+        std::string target;
+        if (cmd == "-c") {
+            if (args.size() < 2) {
+                std::cerr << "Usage: dara -c <command>\n";
+                return 2;
+            }
+            target = args[1];
+        } else {
+            target = join_after_dashdash(args, 1);
+        }
         if (target.empty()) {
             std::cerr << "Usage: dara run [--json] -- <command>\n";
             return 2;
         }
 
         auto ctx = collect_context(cfg, mode, true);
+        if (downgrade_attempt) {
+            append_audit_event(cfg, mode_to_string(ctx.mode), "agent_downgrade_attempt", "agent-latch", ctx.cwd, target);
+        }
         auto guard = evaluate_command_guard(target, ctx, cfg);
         if (guard.action != GuardAction::Allow) {
             append_audit_event(cfg, mode_to_string(ctx.mode), "guard_deny", guard.rule_id, ctx.cwd, target);
@@ -286,7 +304,10 @@ int main(int argc, char** argv) {
             std::cerr << "Usage: dara init <zsh|bash|fish>\n";
             return 2;
         }
-        std::string script = generate_shell_init(args[1], argv[0]);
+        // DARA-25: Embed canonical absolute path of the running binary so PATH hijacking cannot shadow DARA_BIN
+        std::string exe = binary_path();
+        if (exe.empty()) exe = argv[0];
+        std::string script = generate_shell_init(args[1], exe);
         if (script.empty()) {
             std::cerr << "Unsupported shell '" << args[1] << "'. Supported: zsh, bash, fish.\n";
             return 2;
@@ -375,8 +396,9 @@ int main(int argc, char** argv) {
         }
         if (sub == "lock") {
             std::string lp;
-            if (sync_lockfile(mods, lp)) {
-                std::cout << "Pinned " << mods.size() << " module(s) with SHA-256 checksums in " << lp << "\n";
+            bool allow_net = has_flag(args, "--allow-network");
+            if (sync_lockfile(mods, lp, allow_net)) {
+                std::cout << "Pinned " << mods.size() << " module(s) with full-directory SHA-256 checksums in " << lp << "\n";
                 return 0;
             }
             std::cerr << "Failed to write lockfile.\n";
@@ -472,11 +494,12 @@ int main(int argc, char** argv) {
                 std::cout << "Managed Policy Active:\n"
                           << "  Organization:          " << (cfg.policy.org_name.empty() ? "(unnamed)" : cfg.policy.org_name) << "\n"
                           << "  Source:                " << cfg.policy.source_path << (cfg.policy.system_managed ? " (root/system)" : " (env)") << "\n"
+                          << "  Fail-Closed Active:    " << (cfg.policy.fail_closed_active ? ("YES (" + cfg.policy.fail_closed_error + ")") : "no") << "\n"
                           << "  Agent Policy Lock:     " << (cfg.policy.lock_agent_policy.empty() ? "unlocked" : cfg.policy.lock_agent_policy) << "\n"
                           << "  Forbid Permissive:     " << (cfg.policy.forbid_permissive_mode ? "yes" : "no") << "\n"
                           << "  3rd-Party Modules:     " << (cfg.policy.allow_third_party_modules ? "allowed" : "restricted to allowlist") << "\n"
                           << "  Require Lockfile:      " << (cfg.policy.require_lockfile ? "yes" : "no") << "\n"
-                          << "  Require OS Sandbox:    " << (cfg.policy.require_os_sandbox ? "yes (fail-closed)" : "best-effort") << "\n"
+                          << "  Require OS Sandbox:    " << (cfg.policy.require_os_sandbox ? "yes (fail-closed)" : "default fail-closed") << "\n"
                           << "  Disable Web Playground:" << (cfg.policy.disable_web_playground ? " yes" : " no") << "\n"
                           << "  Audit Log Enabled:     " << (cfg.policy.audit_log_enabled ? "yes" : "no") << "\n";
             }
@@ -489,8 +512,9 @@ int main(int argc, char** argv) {
     if (cmd == "audit") {
         std::string sub = args.size() >= 2 ? args[1] : "verify";
         std::string apath = resolve_audit_log_path(cfg);
+        std::string hkey = load_audit_hmac_key(cfg);
         if (sub == "verify") {
-            auto vr = verify_audit_log(apath);
+            auto vr = verify_audit_log(apath, hkey);
             if (has_flag(args, "--json")) {
                 std::cout << audit_verify_to_json(vr) << "\n";
             } else {
@@ -528,7 +552,7 @@ int main(int argc, char** argv) {
         auto issues = audit_modules(mods);
         HistoryStore hs;
         auto sb = probe_os_sandbox();
-        auto av = verify_audit_log(resolve_audit_log_path(cfg));
+        auto av = verify_audit_log(resolve_audit_log_path(cfg), load_audit_hmac_key(cfg));
 
         if (has_flag(args, "--json")) {
             std::ostringstream o;

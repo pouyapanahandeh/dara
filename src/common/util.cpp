@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iomanip>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <sstream>
 #include <sys/resource.h>
@@ -167,7 +168,40 @@ bool has_env(const std::string& key) {
     return v != nullptr && v[0] != '\0';
 }
 
+namespace {
+bool g_system_managed_locked = false;
+} // namespace
+
+void set_system_managed_lock(bool locked) {
+    g_system_managed_locked = locked;
+}
+
+bool is_system_managed_locked() {
+    return g_system_managed_locked;
+}
+
+bool is_root_owned_immutable_path(const std::string& path) {
+    struct stat st {};
+    if (lstat(path.c_str(), &st) != 0) return false;
+    if (S_ISLNK(st.st_mode)) return false;
+    if (st.st_uid != 0) return false;
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return false;
+    return true;
+}
+
+std::string real_home_dir() {
+    struct passwd* pw = getpwuid(getuid());
+    if (pw && pw->pw_dir && pw->pw_dir[0] != '\0') {
+        return std::string(pw->pw_dir);
+    }
+    return home_dir();
+}
+
 std::string home_dir() {
+    if (g_system_managed_locked) {
+        struct passwd* pw = getpwuid(getuid());
+        if (pw && pw->pw_dir && pw->pw_dir[0] != '\0') return std::string(pw->pw_dir);
+    }
     std::string h = get_env_str("HOME");
     if (!h.empty()) return h;
     return "/tmp";
@@ -187,30 +221,36 @@ std::string contract_home(const std::string& path) {
 }
 
 std::string config_dir() {
-    std::string override_dir = get_env_str("DARA_CONFIG_DIR");
-    if (!override_dir.empty()) return expand_home(override_dir);
-    std::string xdg = get_env_str("XDG_CONFIG_HOME");
-    if (!xdg.empty()) return xdg + "/dara";
+    if (!g_system_managed_locked) {
+        std::string override_dir = get_env_str("DARA_CONFIG_DIR");
+        if (!override_dir.empty()) return expand_home(override_dir);
+        std::string xdg = get_env_str("XDG_CONFIG_HOME");
+        if (!xdg.empty()) return xdg + "/dara";
+    }
     return home_dir() + "/.config/dara";
 }
 
 std::string data_dir() {
-    std::string override_dir = get_env_str("DARA_DATA_DIR");
-    if (!override_dir.empty()) return expand_home(override_dir);
-    std::string xdg = get_env_str("XDG_DATA_HOME");
-    if (!xdg.empty()) return xdg + "/dara";
+    if (!g_system_managed_locked) {
+        std::string override_dir = get_env_str("DARA_DATA_DIR");
+        if (!override_dir.empty()) return expand_home(override_dir);
+        std::string xdg = get_env_str("XDG_DATA_HOME");
+        if (!xdg.empty()) return xdg + "/dara";
+    }
     return home_dir() + "/.local/share/dara";
 }
 
 std::string cache_dir() {
-    std::string override_dir = get_env_str("DARA_CACHE_DIR");
-    if (!override_dir.empty()) return expand_home(override_dir);
-    std::string xdg = get_env_str("XDG_CACHE_HOME");
-    if (!xdg.empty()) return xdg + "/dara";
+    if (!g_system_managed_locked) {
+        std::string override_dir = get_env_str("DARA_CACHE_DIR");
+        if (!override_dir.empty()) return expand_home(override_dir);
+        std::string xdg = get_env_str("XDG_CACHE_HOME");
+        if (!xdg.empty()) return xdg + "/dara";
+    }
     return home_dir() + "/.cache/dara";
 }
 
-std::string binary_dir() {
+std::string binary_path() {
     char buf[4096];
     std::string full;
 #ifdef __APPLE__
@@ -224,9 +264,16 @@ std::string binary_dir() {
     ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (len > 0) {
         buf[len] = '\0';
-        full = buf;
+        char realbuf[4096];
+        if (realpath(buf, realbuf)) full = realbuf;
+        else full = buf;
     }
 #endif
+    return full;
+}
+
+std::string binary_dir() {
+    std::string full = binary_path();
     auto pos = full.find_last_of('/');
     return pos == std::string::npos ? "." : full.substr(0, pos);
 }
@@ -401,6 +448,41 @@ std::string sha256_hex(const std::string& data) {
     oss << std::hex << std::setfill('0');
     for (int i = 0; i < 8; ++i) oss << std::setw(8) << h[i];
     return oss.str();
+}
+
+static std::string hex_to_raw_bytes(const std::string& hex) {
+    std::string out;
+    out.reserve(hex.size() / 2);
+    auto nib = [](char c) -> unsigned char {
+        if (c >= '0' && c <= '9') return static_cast<unsigned char>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<unsigned char>(10 + c - 'a');
+        if (c >= 'A' && c <= 'F') return static_cast<unsigned char>(10 + c - 'A');
+        return 0;
+    };
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        out.push_back(static_cast<char>((nib(hex[i]) << 4) | nib(hex[i + 1])));
+    }
+    return out;
+}
+
+// DARA-23: Pure C++20 RFC 2104 HMAC-SHA256 (zero external OpenSSL dependency)
+std::string hmac_sha256_hex(const std::string& key, const std::string& data) {
+    constexpr size_t BLOCK_SIZE = 64;
+    std::string k = key;
+    if (k.size() > BLOCK_SIZE) {
+        k = hex_to_raw_bytes(sha256_hex(k));
+    }
+    if (k.size() < BLOCK_SIZE) {
+        k.append(BLOCK_SIZE - k.size(), '\0');
+    }
+    std::string ipad(BLOCK_SIZE, '\0');
+    std::string opad(BLOCK_SIZE, '\0');
+    for (size_t i = 0; i < BLOCK_SIZE; ++i) {
+        ipad[i] = static_cast<char>(static_cast<unsigned char>(k[i]) ^ 0x36u);
+        opad[i] = static_cast<char>(static_cast<unsigned char>(k[i]) ^ 0x5cu);
+    }
+    std::string inner_raw = hex_to_raw_bytes(sha256_hex(ipad + data));
+    return sha256_hex(opad + inner_raw);
 }
 
 std::optional<std::string> sha256_file(const std::string& path) {

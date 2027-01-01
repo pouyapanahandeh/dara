@@ -39,10 +39,12 @@ struct Config {
     bool security_block_secret_in_history = true;
     bool security_confirm_destructive = true;
     bool security_prod_context_banner = true;
+    bool security_allow_unsandboxed_modules = false; // DARA-21: OS sandbox fails closed by default
 
     // Audit logging (can be enabled by user config or locked on by corporate ManagedPolicy)
     bool audit_log_enabled = false;
     std::string audit_log_path;
+    std::string audit_hmac_key_path;
 
     // Modules
     std::vector<std::string> enabled_modules = {"git-smart", "runtime-detect", "cloud-guard"};
