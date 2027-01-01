@@ -54,7 +54,7 @@ std::vector<ExtraSegment> evaluate_module_segments(
     bool enforce_lockfile = true
 );
 
-bool sync_lockfile(const std::vector<ModuleManifest>& mods, std::string& out_path);
+bool sync_lockfile(const std::vector<ModuleManifest>& mods, std::string& out_path, bool allow_network = false);
 std::vector<AuditIssue> audit_modules(const std::vector<ModuleManifest>& mods);
 
 bool scaffold_new_module(const std::string& name, const std::string& tier, const std::string& base_dir, std::string& out_msg);

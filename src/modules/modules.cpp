@@ -40,28 +40,118 @@ bool resolve_contained_path(const std::string& base_dir, const std::string& rel_
     }
 }
 
-bool has_unsafe_permissions(const ModuleManifest& m) {
-    for (const auto& p : m.permissions.fs_read) {
-        if (p == "*" || p == "/" || p == "/*" || p == "~" || p == "~/" || p == "~/*" ||
-            p.find("..") != std::string::npos || p.find(".ssh") != std::string::npos ||
-            p.find(".aws") != std::string::npos || p.find(".gnupg") != std::string::npos ||
-            p.find(".netrc") != std::string::npos) {
+// DARA-20: Canonical allowlist-oriented check for unsafe fs_read declarations.
+// Rejects /, $HOME, ancestors of $HOME (/Users, /home), and sensitive user credential dirs.
+bool is_unsafe_fs_read_path(const std::string& raw, const std::string& cwd = "") {
+    if (raw.empty() || raw == "*" || raw == "/" || raw == "/*" ||
+        raw == "~" || raw == "~/" || raw == "~/*" ||
+        raw.find("..") != std::string::npos) {
+        return true;
+    }
+
+    std::string expanded = expand_home(raw);
+    if (!expanded.empty() && expanded[0] != '/') {
+        if (cwd.empty()) {
+            // Relative path without cwd context (e.g. static audit): check sensitive substrings only
+            std::string low = to_lower(expanded);
+            if (low.find(".ssh") != std::string::npos || low.find(".aws") != std::string::npos ||
+                low.find(".gnupg") != std::string::npos || low.find(".kube") != std::string::npos ||
+                low.find(".docker") != std::string::npos || low.find(".netrc") != std::string::npos ||
+                low.find(".config") != std::string::npos || low.find("keychains") != std::string::npos) {
+                return true;
+            }
+            return false;
+        }
+        expanded = cwd + "/" + expanded;
+    }
+    while (ends_with(expanded, "/*") || ends_with(expanded, "/**")) {
+        auto sl = expanded.find_last_of('/');
+        if (sl == std::string::npos || sl == 0) return true;
+        expanded = expanded.substr(0, sl);
+    }
+
+    std::string canon;
+    try {
+        canon = std::filesystem::weakly_canonical(expanded).string();
+    } catch (...) {
+        return true;
+    }
+    while (canon.size() > 1 && canon.back() == '/') canon.pop_back();
+    if (canon.empty() || canon == "/") return true;
+
+    std::string h = home_dir();
+    try {
+        h = std::filesystem::weakly_canonical(h).string();
+    } catch (...) {}
+    while (h.size() > 1 && h.back() == '/') h.pop_back();
+
+    // Block $HOME itself AND any ancestor of $HOME (such as /Users or /home)!
+    if (!h.empty()) {
+        if (canon == h) return true;
+        if (starts_with(h, canon + "/")) return true;
+    }
+
+    // Block sensitive system & user credential directories
+    std::string low = to_lower(canon);
+    static const char* BLOCKED_DIRS[] = {
+        "/etc", "/var", "/private/etc", "/private/var", "/users", "/home", "/root",
+        "/.ssh", "/.aws", "/.gnupg", "/.kube", "/.docker", "/.netrc", "/.config",
+        "/library/keychains", "/library/application support"
+    };
+    for (const char* b : BLOCKED_DIRS) {
+        std::string bp(b);
+        if (low == bp || starts_with(low, bp + "/") || low.find(bp + "/") != std::string::npos || ends_with(low, bp)) {
             return true;
         }
     }
     return false;
 }
 
-std::string compute_module_hash(const ModuleManifest& m) {
-    std::string payload;
-    if (auto txt = read_file_text(m.manifest_path)) payload += *txt;
-    if (!m.entry.empty()) {
-        std::string ep;
-        if (resolve_contained_path(m.dir_path, m.entry, ep)) {
-            if (auto etxt = read_file_text(ep)) payload += "\n---\n" + *etxt;
+bool has_unsafe_permissions(const ModuleManifest& m, const std::string& cwd = "") {
+    for (const auto& p : m.permissions.fs_read) {
+        if (is_unsafe_fs_read_path(p, cwd)) {
+            return true;
         }
     }
-    return sha256_hex(payload);
+    return false;
+}
+
+// DARA-22: Full-directory deterministic SHA-256 hash covering ALL files in the module directory
+// (manifest, entry script/binary, helper scripts, and data files) plus POSIX mode bits.
+std::string compute_module_hash(const ModuleManifest& m) {
+    namespace fs = std::filesystem;
+    std::vector<std::pair<std::string, std::string>> entries;
+    try {
+        auto canon_base = fs::weakly_canonical(m.dir_path);
+        std::string base_str = canon_base.string();
+        if (!base_str.empty() && base_str.back() != '/') base_str.push_back('/');
+
+        for (const auto& it : fs::recursive_directory_iterator(canon_base, fs::directory_options::skip_permission_denied)) {
+            if (it.is_directory()) continue;
+            auto rel = fs::relative(it.path(), canon_base).generic_string();
+            // Reject symlinks escaping the module directory
+            auto resolved = fs::weakly_canonical(it.path()).string();
+            if (!starts_with(resolved, base_str)) {
+                return "symlink-escape-invalid";
+            }
+            if (!fs::is_regular_file(resolved)) continue;
+            entries.emplace_back(rel, resolved);
+        }
+    } catch (...) {
+        return "";
+    }
+
+    std::sort(entries.begin(), entries.end());
+    std::ostringstream payload;
+    for (const auto& [rel, full] : entries) {
+        struct stat st {};
+        unsigned mode = (stat(full.c_str(), &st) == 0) ? (static_cast<unsigned>(st.st_mode) & 0777u) : 0u;
+        payload << "FILE:" << rel << ":MODE:" << mode << "\n";
+        if (auto txt = read_file_text(full)) {
+            payload << txt->size() << "\n" << *txt << "\n";
+        }
+    }
+    return sha256_hex(payload.str());
 }
 
 bool load_manifest_from_dir(const std::string& dir, bool builtin, const Config& cfg, ModuleManifest& out) {
@@ -190,24 +280,31 @@ bool parse_flat_json_object(const std::string& raw, std::map<std::string, std::s
 std::vector<ModuleManifest> discover_modules(const Config& cfg) {
     std::map<std::string, ModuleManifest> by_name;
 
-    std::vector<std::pair<std::string, bool>> roots = {
-        {binary_dir() + "/builtins/modules", true},
-        {binary_dir() + "/../builtins/modules", true},
-        {binary_dir() + "/../share/dara/builtins/modules", true},
-        {data_dir() + "/builtins/modules", true},
-        {config_dir() + "/modules", false}
+    // DARA-19: Never blindly trust user-writable "builtins" directories!
+    // Only compiled-in native segments or root-owned, non-group/world-writable directories are builtin.
+    std::vector<std::string> roots = {
+        binary_dir() + "/builtins/modules",
+        binary_dir() + "/../builtins/modules",
+        binary_dir() + "/../share/dara/builtins/modules",
+        data_dir() + "/builtins/modules",
+        config_dir() + "/modules"
     };
 
-    for (const auto& [root, is_builtin] : roots) {
+    for (const auto& root : roots) {
         if (!dir_exists(root)) continue;
+        bool root_immutable = is_root_owned_immutable_path(root);
         for (const auto& entry : list_dir_entries(root)) {
             std::string full = root + "/" + entry;
             if (!dir_exists(full)) continue;
+            bool is_trusted_dir = root_immutable && is_root_owned_immutable_path(full);
             ModuleManifest m;
-            if (load_manifest_from_dir(full, is_builtin, cfg, m)) {
-                // DARA-04: Never allow user modules to shadow reserved built-in modules
-                if (!is_builtin && is_reserved_builtin_name(m.name)) {
-                    continue;
+            if (load_manifest_from_dir(full, is_trusted_dir, cfg, m)) {
+                if (is_reserved_builtin_name(m.name)) {
+                    // Built-in native segments (git-smart, runtime-detect, cloud-guard) are compiled into Dara
+                    if (root == config_dir() + "/modules") {
+                        continue; // DARA-04: Never allow user modules to shadow reserved built-ins
+                    }
+                    m.builtin = true;
                 }
                 by_name[m.name] = std::move(m);
             }
@@ -245,12 +342,12 @@ std::vector<ExtraSegment> evaluate_module_segments(
                 continue;
             }
         }
-        // DARA-04: Block execution if module declares unsafe permissions
-        if (has_unsafe_permissions(m)) {
+        // DARA-04 / DARA-20: Block execution if module declares unsafe or $HOME-overlapping fs_read permissions
+        if (has_unsafe_permissions(m, ctx.cwd)) {
             append_audit_event(cfg, mode_to_string(ctx.mode), "module_blocked", "unsafe-permissions", ctx.cwd, m.name);
             continue;
         }
-        // DARA-04: Verify SHA-256 against dara.lock at runtime before executing modules
+        // DARA-04 / DARA-20: Verify SHA-256 and network+fs_read approval against dara.lock at runtime
         if (enforce_lockfile && !m.builtin) {
             if (cfg.policy.loaded && cfg.policy.require_lockfile && !has_lock) {
                 append_audit_event(cfg, mode_to_string(ctx.mode), "module_blocked", "missing-lockfile", ctx.cwd, m.name);
@@ -260,6 +357,14 @@ std::vector<ExtraSegment> evaluate_module_segments(
                 std::string pinned = lock_doc.get_string(m.name + ".sha256");
                 if (pinned.empty() || pinned != m.sha256) {
                     append_audit_event(cfg, mode_to_string(ctx.mode), "module_blocked", "lockfile-sha256-mismatch", ctx.cwd, m.name);
+                    continue;
+                }
+            }
+            // DARA-20: Require explicit lockfile acknowledgment before combining network=true with fs_read
+            if (m.permissions.network && !m.permissions.fs_read.empty()) {
+                bool net_approved = has_lock && lock_doc.get_bool(m.name + ".allow_network", false);
+                if (!net_approved) {
+                    append_audit_event(cfg, mode_to_string(ctx.mode), "module_blocked", "unapproved-network-fs-read", ctx.cwd, m.name);
                     continue;
                 }
             }
@@ -325,10 +430,10 @@ std::vector<ExtraSegment> evaluate_module_segments(
                 argv = {ep};
             }
 
-            // Enforce OS-level kernel sandbox (Landlock+seccomp on Linux, Seatbelt SBPL on macOS) + RLIMIT_FSIZE=0
+            // DARA-21: OS-level kernel sandbox fails CLOSED by default for all non-builtin modules
             SandboxPolicy sp;
             sp.enabled = true;
-            sp.fail_closed = cfg.policy.loaded && cfg.policy.require_os_sandbox;
+            sp.fail_closed = !cfg.security_allow_unsandboxed_modules || (cfg.policy.loaded && cfg.policy.require_os_sandbox);
             sp.allow_network = m.permissions.network;
             sp.forbid_file_writes = true;
             sp.module_dir = m.dir_path;
@@ -337,6 +442,9 @@ std::vector<ExtraSegment> evaluate_module_segments(
             sp.exec_allow = m.permissions.exec;
 
             auto res = exec_capture(argv, std::max(10, m.timeout_ms), ctx_json, env, /*forbid_file_writes=*/true, &sp);
+            if (res.exit_code == 126 && sp.fail_closed) {
+                append_audit_event(cfg, mode_to_string(ctx.mode), "module_blocked", "os-sandbox-failed-closed", ctx.cwd, m.name);
+            }
             if (!res.timed_out && res.exit_code == 0) {
                 std::string raw = trim(res.stdout_str);
                 if (!raw.empty()) {
@@ -358,16 +466,20 @@ std::vector<ExtraSegment> evaluate_module_segments(
     return segs;
 }
 
-bool sync_lockfile(const std::vector<ModuleManifest>& mods, std::string& out_path) {
+bool sync_lockfile(const std::vector<ModuleManifest>& mods, std::string& out_path, bool allow_network) {
     out_path = config_dir() + "/dara.lock";
     std::ostringstream o;
-    o << "# Dara Module Integrity Lockfile (SHA-256)\n";
+    o << "# Dara Module Integrity Lockfile (Full-Directory SHA-256)\n";
     o << "# Generated automatically by `dara module lock`\n\n";
     for (const auto& m : mods) {
         o << "[" << m.name << "]\n";
         o << "version = \"" << m.version << "\"\n";
         o << "runtime = \"" << m.runtime << "\"\n";
-        o << "sha256 = \"" << m.sha256 << "\"\n\n";
+        o << "sha256 = \"" << m.sha256 << "\"\n";
+        if (allow_network && m.permissions.network) {
+            o << "allow_network = true\n";
+        }
+        o << "\n";
     }
     return write_file_text(out_path, o.str());
 }
@@ -397,10 +509,15 @@ std::vector<AuditIssue> audit_modules(const std::vector<ModuleManifest>& mods) {
                 issues.push_back({m.name, "error", "SHA-256 MISMATCH! Expected " + pinned.substr(0, 12) + "..., got " + m.sha256.substr(0, 12) + "..."});
             }
         }
-        if (m.permissions.network) {
+        if (m.permissions.network && !m.permissions.fs_read.empty()) {
+            bool net_ok = has_lock && lock.get_bool(m.name + ".allow_network", false);
+            if (!net_ok) {
+                issues.push_back({m.name, "error", "Combines `network = true` with `fs_read` without explicit lockfile approval (run `dara module lock --allow-network`)."});
+            }
+        } else if (m.permissions.network) {
             issues.push_back({m.name, "warn", "Requests elevated `network = true` capability."});
         }
-        if (has_unsafe_permissions(m)) {
+        if (!m.builtin && has_unsafe_permissions(m)) {
             issues.push_back({m.name, "error", "Requests overly broad or sensitive fs_read permission."});
         }
         if (m.timeout_ms > 200) {
@@ -459,7 +576,7 @@ bool scaffold_new_module(const std::string& name, const std::string& tier, const
             "timeout_ms = 50\n\n"
             "[permissions]\n"
             "env_read = [\"USER\"]\n"
-            "fs_read = [\".\"]\n"
+            "fs_read = []\n"
             "exec = []\n"
             "network = false\n";
         std::string script =

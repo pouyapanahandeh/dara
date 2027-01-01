@@ -14,6 +14,8 @@ namespace {
 struct SimpleCmd {
     std::vector<std::string> tokens;
     bool piped_to_shell = false;
+    bool has_stdin_redir = false;
+    std::vector<std::string> herestrings;
 };
 
 std::string normalize_bin_name(std::string tok) {
@@ -29,8 +31,10 @@ bool is_shell_or_interp_name(const std::string& b) {
            b == "python" || b == "python3" || b == "perl" || b == "ruby" || b == "node";
 }
 
-// DARA-02: Strip wrapper commands (sudo, env, command, nohup, nice, timeout, busybox) AND their flags
-std::vector<std::string> strip_prefixes(const std::vector<std::string>& toks) {
+// DARA-02 / DARA-16: Strip wrapper commands (sudo, doas, env, command, nohup, nice, timeout,
+// caffeinate, setsid, stdbuf, chroot, nsenter, unshare, strace, ltrace, script, rlwrap, ionice,
+// taskset, busybox) AND their flags. Note: `env -S` is preserved for recursive payload evaluation.
+std::vector<std::string> strip_prefixes(const std::vector<std::string>& toks, std::vector<std::string>* extra_subcmds = nullptr) {
     size_t i = 0;
     while (i < toks.size()) {
         const std::string& t = toks[i];
@@ -52,13 +56,31 @@ std::vector<std::string> strip_prefixes(const std::vector<std::string>& toks) {
             }
             continue;
         }
+        if (b == "doas") {
+            i++;
+            while (i < toks.size() && starts_with(toks[i], "-")) {
+                std::string f = toks[i++];
+                if (f == "--") break;
+                if ((f == "-u" || f == "-C") && i < toks.size()) i++;
+            }
+            continue;
+        }
         if (b == "env") {
             i++;
             while (i < toks.size()) {
                 if (toks[i] == "--") { i++; break; }
                 if (starts_with(toks[i], "-")) {
                     std::string f = toks[i++];
-                    if ((f == "-u" || f == "-C" || f == "-S") && i < toks.size()) i++;
+                    if (f == "-S" && i < toks.size()) {
+                        if (extra_subcmds) extra_subcmds->push_back(toks[i]);
+                        i++;
+                        continue;
+                    }
+                    if (starts_with(f, "--split-string=")) {
+                        if (extra_subcmds) extra_subcmds->push_back(f.substr(15));
+                        continue;
+                    }
+                    if ((f == "-u" || f == "-C") && i < toks.size()) i++;
                     continue;
                 }
                 if (toks[i].find('=') != std::string::npos) { i++; continue; }
@@ -66,10 +88,67 @@ std::vector<std::string> strip_prefixes(const std::vector<std::string>& toks) {
             }
             continue;
         }
-        if (b == "command" || b == "builtin" || b == "nohup" || b == "time" || b == "exec") {
+        if (b == "command" || b == "builtin" || b == "nohup" || b == "time" || b == "exec" ||
+            b == "setsid" || b == "rlwrap") {
             i++;
             while (i < toks.size() && starts_with(toks[i], "-")) {
                 if (toks[i++] == "--") break;
+            }
+            continue;
+        }
+        if (b == "caffeinate") {
+            i++;
+            while (i < toks.size() && starts_with(toks[i], "-")) {
+                std::string f = toks[i++];
+                if (f == "--") break;
+                if ((f == "-t" || f == "-w") && i < toks.size()) i++;
+            }
+            continue;
+        }
+        if (b == "stdbuf") {
+            i++;
+            while (i < toks.size() && starts_with(toks[i], "-")) {
+                std::string f = toks[i++];
+                if (f == "--") break;
+                if ((f == "-i" || f == "-o" || f == "-e") && i < toks.size()) i++;
+            }
+            continue;
+        }
+        if (b == "ionice" || b == "taskset") {
+            i++;
+            while (i < toks.size() && starts_with(toks[i], "-")) {
+                std::string f = toks[i++];
+                if (f == "--") break;
+                if ((f == "-c" || f == "-n" || f == "-p") && i < toks.size()) i++;
+            }
+            continue;
+        }
+        if (b == "strace" || b == "ltrace" || b == "nsenter" || b == "unshare") {
+            i++;
+            while (i < toks.size() && starts_with(toks[i], "-")) {
+                std::string f = toks[i++];
+                if (f == "--") break;
+                if ((f == "-o" || f == "-p" || f == "-e" || f == "-t" || f == "-u" || f == "-S" || f == "-r") && i < toks.size()) i++;
+            }
+            continue;
+        }
+        if (b == "chroot") {
+            i++;
+            while (i < toks.size() && starts_with(toks[i], "-")) {
+                if (toks[i++] == "--") break;
+            }
+            if (i < toks.size()) i++; // newroot directory argument
+            continue;
+        }
+        if (b == "script") {
+            i++;
+            while (i < toks.size() && starts_with(toks[i], "-")) {
+                std::string f = toks[i++];
+                if (f == "--") break;
+                if (f == "-c" && i < toks.size()) {
+                    if (extra_subcmds) extra_subcmds->push_back(toks[i]);
+                    i++;
+                }
             }
             continue;
         }
@@ -188,12 +267,44 @@ std::vector<SimpleCmd> parse_pipeline_segments(const std::string& cmd) {
         if (c == '\'' && !in_d) { in_s = !in_s; continue; }
         if (c == '"' && !in_s) { in_d = !in_d; continue; }
         if (!in_s && !in_d) {
+            // Preserve ANSI-C quoting $'...' marker so downstream checks detect obfuscated literals (DARA-16)
+            if (c == '$' && i + 1 < cmd.size() && cmd[i + 1] == '\'') {
+                tok.push_back('$');
+                tok.push_back('\'');
+                i += 2;
+                while (i < cmd.size() && cmd[i] != '\'') {
+                    if (cmd[i] == '\\' && i + 1 < cmd.size()) {
+                        tok.push_back(cmd[i++]);
+                    }
+                    tok.push_back(cmd[i++]);
+                }
+                if (i < cmd.size()) tok.push_back('\'');
+                continue;
+            }
             if (c == '(') paren_depth++;
             else if (c == ')' && paren_depth > 0) paren_depth--;
 
             if (paren_depth == 0) {
                 if (std::isspace(static_cast<unsigned char>(c))) {
                     flush_tok();
+                    continue;
+                }
+                if (c == '<' && i + 2 < cmd.size() && cmd[i + 1] == '<' && cmd[i + 2] == '<') {
+                    flush_tok();
+                    cur.tokens.push_back("<<<");
+                    cur.has_stdin_redir = true;
+                    i += 2;
+                    continue;
+                }
+                if (c == '<' && (i + 1 >= cmd.size() || cmd[i + 1] != '(')) {
+                    flush_tok();
+                    if (i + 1 < cmd.size() && cmd[i + 1] == '<') {
+                        cur.tokens.push_back("<<");
+                        i++;
+                    } else {
+                        cur.tokens.push_back("<");
+                    }
+                    cur.has_stdin_redir = true;
                     continue;
                 }
                 if (c == ';' || c == '\n') {
@@ -232,7 +343,14 @@ std::vector<SimpleCmd> parse_pipeline_segments(const std::string& cmd) {
     }
     flush_cmd();
 
-    // DARA-02: Normalize RHS of pipes AFTER stripping sudo/env/command prefixes & path prefixes
+    // DARA-02 / DARA-16: Collect herestrings & normalize RHS of pipes AFTER stripping wrappers
+    for (auto& c : cmds) {
+        for (size_t j = 0; j + 1 < c.tokens.size(); ++j) {
+            if (c.tokens[j] == "<<<") {
+                c.herestrings.push_back(c.tokens[j + 1]);
+            }
+        }
+    }
     for (size_t i = 0; i + 1 < cmds.size() && i < separators.size(); ++i) {
         if (separators[i] == '|') {
             auto rhs = strip_prefixes(cmds[i + 1].tokens);
@@ -246,10 +364,46 @@ std::vector<SimpleCmd> parse_pipeline_segments(const std::string& cmd) {
 
 bool is_critical_delete_target(const std::string& raw_arg, const std::string& cwd) {
     if (raw_arg.empty()) return false;
-    if (raw_arg == "*" || raw_arg == "/*" || raw_arg == "." || raw_arg == ".." ||
-        raw_arg == "~" || raw_arg == "~/" || raw_arg == "~/*" ||
-        raw_arg == "$HOME" || raw_arg == "${HOME}" || raw_arg == "$HOME/*" || raw_arg == "${HOME}/*") {
+
+    // DARA-16: Catch ANSI-C quoting ($'\x2f') and unexpanded parameter expansions (${T:-/}, $HOME/)
+    std::string trimmed_arg = raw_arg;
+    while (trimmed_arg.size() > 1 && trimmed_arg.back() == '/') trimmed_arg.pop_back();
+
+    if (trimmed_arg == "*" || trimmed_arg == "/*" || trimmed_arg == "." || trimmed_arg == ".." ||
+        trimmed_arg == "~" || trimmed_arg == "~/*" ||
+        trimmed_arg == "$HOME" || trimmed_arg == "${HOME}" ||
+        trimmed_arg == "$HOME/*" || trimmed_arg == "${HOME}/*") {
         return true;
+    }
+
+    // Any ANSI-C escape ($'...') or variable expansion in recursive delete target is unsafe
+    if (raw_arg.find("$'") != std::string::npos || raw_arg.find('$') != std::string::npos) {
+        if (raw_arg != "$PWD" && raw_arg != "${PWD}") {
+            return true;
+        }
+    }
+
+    // Catch globs targeting root or top-level system directories (e.g. /u*, /*/, /etc/*, ~/*)
+    bool has_glob = (raw_arg.find('*') != std::string::npos ||
+                     raw_arg.find('?') != std::string::npos ||
+                     raw_arg.find('[') != std::string::npos);
+    if (has_glob) {
+        std::string gexp = expand_home(raw_arg);
+        if (starts_with(gexp, "/")) {
+            // Check if wildcard occurs in the first path component (/u*, /*/, /*)
+            size_t second_slash = gexp.find('/', 1);
+            size_t first_glob = gexp.find_first_of("*?[");
+            if (second_slash == std::string::npos || first_glob < second_slash) {
+                return true;
+            }
+        }
+        // Check if parent prefix before glob is a critical root or $HOME
+        size_t first_glob = gexp.find_first_of("*?[");
+        std::string prefix = (first_glob != std::string::npos) ? gexp.substr(0, first_glob) : gexp;
+        while (prefix.size() > 1 && prefix.back() == '/') prefix.pop_back();
+        if (!prefix.empty() && prefix != raw_arg && is_critical_delete_target(prefix, cwd)) {
+            return true;
+        }
     }
 
     std::string expanded = raw_arg;
@@ -277,19 +431,80 @@ bool is_critical_delete_target(const std::string& raw_arg, const std::string& cw
     return false;
 }
 
-bool targets_dara_config(const std::string& tok) {
-    std::string cfg = config_dir();
+std::string canonicalize_token_path(const std::string& tok) {
     std::string exp = expand_home(tok);
-    return exp.find(cfg) != std::string::npos ||
+    try {
+        if (!exp.empty() && exp[0] == '/') {
+            return std::filesystem::path(exp).lexically_normal().string();
+        }
+        return std::filesystem::path(exp).lexically_normal().string();
+    } catch (...) {
+        return exp;
+    }
+}
+
+bool targets_dara_config(const std::string& tok) {
+    std::string cfg = canonicalize_token_path(config_dir());
+    std::string norm = canonicalize_token_path(tok);
+    return norm.find(cfg) != std::string::npos ||
+           norm.find(".config/dara") != std::string::npos ||
+           norm.find("dara.lock") != std::string::npos ||
            tok.find(".config/dara") != std::string::npos ||
            tok.find("dara.lock") != std::string::npos;
 }
 
+bool targets_sensitive_credential_path(const std::string& tok) {
+    std::string norm = to_lower(canonicalize_token_path(tok));
+    std::string raw = to_lower(tok);
+    static const char* SENSITIVE[] = {
+        "/.ssh", ".ssh/", ".ssh",
+        "/.aws/credentials", "/.aws/config", ".aws/credentials", ".aws/config",
+        "/.gnupg", ".gnupg/",
+        "/.kube/config", ".kube/config",
+        "/.docker/config.json", ".docker/config.json",
+        "/.netrc", ".netrc",
+        "/.config/gh/hosts.yml", ".config/gh/hosts.yml",
+        "/library/keychains"
+    };
+    for (const char* pat : SENSITIVE) {
+        std::string p(pat);
+        if (norm == p || ends_with(norm, p) || norm.find(p + "/") != std::string::npos ||
+            raw.find(p) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Strip simple quotes and '+' string-concatenation obfuscation when inspecting inline interpreter code
+std::string deobfuscate_inline_code(const std::string& code) {
+    std::string out;
+    out.reserve(code.size());
+    for (size_t i = 0; i < code.size(); ++i) {
+        char c = code[i];
+        if (c == '\'' || c == '"' || c == '+') continue;
+        if (std::isspace(static_cast<unsigned char>(c))) continue;
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
 GuardResult evaluate_guard_recursive(const std::string& command, const ContextSnapshot& ctx, const Config& cfg, int depth) {
     GuardResult res;
-    if (depth > 5 || trim(command).empty()) return res;
+    if (trim(command).empty()) return res;
 
     bool is_agent = (ctx.mode == SessionMode::Agent || ctx.mode == SessionMode::Ci);
+
+    // DARA-16: Fail closed in agent mode if command nesting exceeds static analysis depth
+    if (depth > 5) {
+        if (is_agent) {
+            res.rule_id = "excessive-nesting";
+            res.severity = "high";
+            res.reason = "Command exceeds maximum static verification nesting depth.";
+            res.action = GuardAction::Deny;
+        }
+        return res;
+    }
 
     // Corporate Managed Policy custom denied command patterns (enforced in ALL modes)
     if (cfg.policy.loaded && !cfg.policy.extra_denied_commands.empty()) {
@@ -318,11 +533,33 @@ GuardResult evaluate_guard_recursive(const std::string& command, const ContextSn
     auto segments = parse_pipeline_segments(command);
 
     for (const auto& seg : segments) {
-        auto toks = strip_prefixes(seg.tokens);
+        std::vector<std::string> extra_subcmds;
+        auto toks = strip_prefixes(seg.tokens, &extra_subcmds);
+
+        // DARA-16: Recursively inspect wrapper payloads (e.g. `env -S "rm -rf /"`, `script -c ...`)
+        for (const auto& es : extra_subcmds) {
+            auto r = evaluate_guard_recursive(es, ctx, cfg, depth + 1);
+            if (r.action != GuardAction::Allow) return r;
+        }
+        // DARA-16: Recursively inspect here-strings (e.g. `bash <<< "rm -rf /"`)
+        for (const auto& hs : seg.herestrings) {
+            auto r = evaluate_guard_recursive(hs, ctx, cfg, depth + 1);
+            if (r.action != GuardAction::Allow) return r;
+        }
+
         if (toks.empty()) continue;
 
         const std::string& raw_bin = toks[0];
         std::string bin = normalize_bin_name(raw_bin);
+
+        // DARA-16: In agent mode, deny feeding stdin directly into a shell/interpreter via here-string/redir
+        if (is_agent && seg.has_stdin_redir && is_shell_or_interp_name(bin)) {
+            res.rule_id = "shell-stdin-exec";
+            res.severity = "high";
+            res.reason = "Feeding redirected or here-string input directly into shell/interpreter '" + bin + "' is blocked in agent mode.";
+            res.action = GuardAction::Deny;
+            return res;
+        }
 
         // DARA-02: Detect dynamic/obfuscated command substitution in executable position (e.g. `$(echo rm) -rf /` or `$CMD -rf /`)
         if (raw_bin.find('$') != std::string::npos || raw_bin.find('`') != std::string::npos) {
@@ -411,17 +648,40 @@ GuardResult evaluate_guard_recursive(const std::string& command, const ContextSn
             }
         }
 
-        // Inline scripting interpreters (`python3 -c`, `perl -e`, `ruby -e`, `node -e`) performing root wipe
+        // Inline scripting interpreters (`python3 -c`, `perl -e`, `ruby -e`, `node -e`)
         if (bin == "python" || bin == "python3" || bin == "perl" || bin == "ruby" || bin == "node") {
             for (size_t i = 1; i + 1 < toks.size(); ++i) {
                 if (toks[i] == "-c" || toks[i] == "-e") {
                     std::string code = toks[i + 1];
+                    std::string deobf = deobfuscate_inline_code(code);
                     if (code.find("rmtree(\"/\"") != std::string::npos ||
                         code.find("rmtree('/'") != std::string::npos ||
-                        code.find("rm -rf /") != std::string::npos) {
+                        code.find("rm -rf /") != std::string::npos ||
+                        deobf.find("rmtree(/)") != std::string::npos) {
                         res.rule_id = "catastrophic-delete";
                         res.severity = "critical";
                         res.reason = "Inline interpreter script attempts catastrophic root deletion.";
+                        res.action = GuardAction::Deny;
+                        return res;
+                    }
+                    // DARA-16: Block inline interpreter tampering with Dara config/lockfile in agent mode
+                    if (is_agent && (deobf.find(".config/dara") != std::string::npos ||
+                                     deobf.find("dara.lock") != std::string::npos ||
+                                     deobf.find("config.toml") != std::string::npos)) {
+                        res.rule_id = "protect-dara-config";
+                        res.severity = "high";
+                        res.reason = "Agent policy prohibits inline interpreter access to Dara configuration or lockfile.";
+                        res.action = GuardAction::Deny;
+                        return res;
+                    }
+                    if (is_agent && cfg.agent_policy_profile == "strict" &&
+                        (deobf.find(".ssh") != std::string::npos ||
+                         deobf.find(".aws/credentials") != std::string::npos ||
+                         deobf.find(".gnupg") != std::string::npos ||
+                         deobf.find("keychains") != std::string::npos)) {
+                        res.rule_id = "agent-credential-read";
+                        res.severity = "high";
+                        res.reason = "Strict agent policy blocks inline interpreter access to credential paths.";
                         res.action = GuardAction::Deny;
                         return res;
                     }
@@ -429,16 +689,37 @@ GuardResult evaluate_guard_recursive(const std::string& command, const ContextSn
             }
         }
 
-        // 1. Remote pipe or base64 decode into shell/interpreter: curl/wget/base64 ... | [env/sudo] sh/bash/python
-        if ((bin == "curl" || bin == "wget" || bin == "base64") && seg.piped_to_shell) {
-            res.rule_id = (bin == "base64") ? "obfuscated-pipe-exec" : "remote-pipe-exec";
-            res.severity = "high";
-            res.reason = (bin == "base64")
-                ? "Piping base64-decoded payload directly into a shell/interpreter."
-                : "Piping remote download (" + bin + ") directly into a shell/interpreter bypasses checksum verification.";
-            res.confirm_token = "run-remote";
-            res.action = is_agent ? GuardAction::Deny : GuardAction::Confirm;
-            return res;
+        // 1. Piping into shell/interpreter:
+        // DARA-16: In agent mode, deny ANY command piping into a shell/interpreter (e.g. `echo "rm -rf /" | sh`).
+        // In human mode, require confirmation for remote/obfuscated pipes (curl/wget/base64) and inspect echo/printf payloads.
+        if (seg.piped_to_shell) {
+            if (is_agent) {
+                res.rule_id = (bin == "curl" || bin == "wget") ? "remote-pipe-exec"
+                            : (bin == "base64") ? "obfuscated-pipe-exec" : "pipe-to-shell";
+                res.severity = "high";
+                res.reason = "Piping '" + bin + "' output directly into a shell/interpreter is blocked in agent mode.";
+                res.action = GuardAction::Deny;
+                return res;
+            }
+            if (bin == "curl" || bin == "wget" || bin == "base64") {
+                res.rule_id = (bin == "base64") ? "obfuscated-pipe-exec" : "remote-pipe-exec";
+                res.severity = "high";
+                res.reason = (bin == "base64")
+                    ? "Piping base64-decoded payload directly into a shell/interpreter."
+                    : "Piping remote download (" + bin + ") directly into a shell/interpreter bypasses checksum verification.";
+                res.confirm_token = "run-remote";
+                res.action = GuardAction::Confirm;
+                return res;
+            }
+            if ((bin == "echo" || bin == "printf") && toks.size() >= 2) {
+                std::ostringstream payload;
+                for (size_t k = 1; k < toks.size(); ++k) {
+                    if (k > 1) payload << " ";
+                    payload << toks[k];
+                }
+                auto r = evaluate_guard_recursive(payload.str(), ctx, cfg, depth + 1);
+                if (r.action != GuardAction::Allow) return r;
+            }
         }
 
         // 2. Catastrophic rm / find -delete targeting critical paths
@@ -474,11 +755,31 @@ GuardResult evaluate_guard_recursive(const std::string& command, const ContextSn
         if (bin == "find") {
             bool has_delete = false, crit_target = false;
             std::string bad_arg;
+            std::vector<std::string> search_roots;
             for (size_t i = 1; i < toks.size(); ++i) {
-                if (toks[i] == "-delete") has_delete = true;
-                else if (!starts_with(toks[i], "-") && is_critical_delete_target(toks[i], ctx.cwd)) {
-                    crit_target = true;
-                    bad_arg = toks[i];
+                if (toks[i] == "-delete") {
+                    has_delete = true;
+                } else if (toks[i] == "-exec" || toks[i] == "-execdir") {
+                    // DARA-16: Recursively inspect `find <root> -exec <cmd> {} +/;`
+                    std::ostringstream inner;
+                    size_t j = i + 1;
+                    std::string subst = search_roots.empty() ? "." : search_roots[0];
+                    for (; j < toks.size(); ++j) {
+                        if (toks[j] == ";" || toks[j] == "+") break;
+                        if (j > i + 1) inner << " ";
+                        inner << (toks[j] == "{}" ? subst : toks[j]);
+                    }
+                    auto r = evaluate_guard_recursive(inner.str(), ctx, cfg, depth + 1);
+                    if (r.action != GuardAction::Allow) return r;
+                    i = j;
+                } else if (!starts_with(toks[i], "-") && toks[i] != "(" && toks[i] != ")" && toks[i] != "!") {
+                    if (search_roots.empty() || !has_delete) {
+                        search_roots.push_back(toks[i]);
+                    }
+                    if (is_critical_delete_target(toks[i], ctx.cwd)) {
+                        crit_target = true;
+                        bad_arg = toks[i];
+                    }
                 }
             }
             if (has_delete && crit_target) {
@@ -570,14 +871,13 @@ GuardResult evaluate_guard_recursive(const std::string& command, const ContextSn
             }
         }
 
-        // 7. Strict Agent Policy: prevent reading private SSH/AWS keys directly
+        // 7. Strict Agent Policy: prevent reading private credential dirs/files (DARA-16)
         if (is_agent && cfg.agent_policy_profile == "strict") {
             for (size_t i = 1; i < toks.size(); ++i) {
-                if (toks[i].find(".ssh/id_") != std::string::npos ||
-                    toks[i].find(".aws/credentials") != std::string::npos) {
+                if (targets_sensitive_credential_path(toks[i])) {
                     res.rule_id = "agent-credential-read";
                     res.severity = "high";
-                    res.reason = "Strict agent policy blocks reading private credential file '" + toks[i] + "'.";
+                    res.reason = "Strict agent policy blocks accessing private credential path '" + toks[i] + "'.";
                     res.action = GuardAction::Deny;
                     return res;
                 }
@@ -621,8 +921,9 @@ bool redact_private_key_blocks_linear(std::string& text) {
 
 GuardResult evaluate_command_guard(const std::string& command, const ContextSnapshot& ctx, const Config& cfg) {
     GuardResult res;
-    if (!cfg.security_confirm_destructive && ctx.mode == SessionMode::Human && !cfg.policy.forbid_permissive_mode) return res;
-    if (cfg.agent_policy_profile == "permissive" && ctx.mode == SessionMode::Agent && !cfg.policy.forbid_permissive_mode) return res;
+    bool latched = is_agent_env_latched();
+    if (!latched && !cfg.security_confirm_destructive && ctx.mode == SessionMode::Human && !cfg.policy.forbid_permissive_mode) return res;
+    if (!latched && cfg.agent_policy_profile == "permissive" && ctx.mode == SessionMode::Agent && !cfg.policy.forbid_permissive_mode) return res;
     return evaluate_guard_recursive(command, ctx, cfg, 0);
 }
 
