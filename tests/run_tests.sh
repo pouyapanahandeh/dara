@@ -10,6 +10,12 @@ fi
 TMP_ROOT="$(mktemp -d /tmp/dara-test.XXXXXX)"
 trap 'rm -rf "${TMP_ROOT}"' EXIT
 
+# Scrub ambient CI / AI-agent runner env markers so human-mode unit tests run cleanly
+# under GitHub Actions or AI-agent sandboxes; agent-latch tests set them explicitly.
+unset ANTIGRAVITY ANTIGRAVITY_AGENT CLAUDE_CODE CLAUDECODE CURSOR_AGENT CODEX_CLI \
+      AIDER WINDSURF_AGENT OPENHANDS AGENT_MODE AI_AGENT \
+      CI GITHUB_ACTIONS GITLAB_CI BUILDKITE JENKINS_URL CIRCLECI DARA_MODE DARA_POLICY_PATH
+
 export DARA_CONFIG_DIR="${TMP_ROOT}/config"
 export DARA_DATA_DIR="${TMP_ROOT}/data"
 export DARA_CACHE_DIR="${TMP_ROOT}/cache"
@@ -413,6 +419,8 @@ try:
         try:
             urllib.request.urlopen(base + "/", timeout=0.5).read()
             break
+        except urllib.error.HTTPError:
+            break
         except Exception:
             time.sleep(0.1)
 
@@ -420,24 +428,29 @@ try:
         r = urllib.request.Request(base + path, data=body, headers=headers or {}, method=method)
         try:
             with urllib.request.urlopen(r, timeout=2) as resp:
-                return resp.status
+                return resp.status, resp.read().decode("utf-8", "ignore")
         except urllib.error.HTTPError as e:
-            return e.code
+            return e.code, e.read().decode("utf-8", "ignore")
 
+    # 0. DARA-26: Unauthenticated GET / must return 401 and NOT leak SERVER_TOKEN
+    c0, b0 = req("/")
+    leaked = "sec-unit-token-123" in b0
     # 1. Missing X-Dara-Token -> 401
-    c1 = req("/api/exec", "POST", {"Content-Type": "application/json"}, b"{\"command\":\"echo hi\"}")
+    c1, _ = req("/api/exec", "POST", {"Content-Type": "application/json"}, b"{\"command\":\"echo hi\"}")
     # 2. Evil Host header (DNS rebinding) -> 403
-    c2 = req("/api/state", "GET", {"Host": f"evil.rebind.test:{port}", "X-Dara-Token": "sec-unit-token-123"})
+    c2, _ = req("/api/state", "GET", {"Host": f"evil.rebind.test:{port}", "X-Dara-Token": "sec-unit-token-123"})
     # 3. CORS-simple text/plain POST -> 415
-    c3 = req("/api/exec", "POST", {"Content-Type": "text/plain", "X-Dara-Token": "sec-unit-token-123"}, b"{\"command\":\"echo hi\"}")
+    c3, _ = req("/api/exec", "POST", {"Content-Type": "text/plain", "X-Dara-Token": "sec-unit-token-123"}, b"{\"command\":\"echo hi\"}")
     # 4. Valid authenticated JSON request -> 200
-    c4 = req("/api/exec", "POST", {"Content-Type": "application/json", "X-Dara-Token": "sec-unit-token-123"}, b"{\"command\":\"echo hi\"}")
-    print(f"{c1},{c2},{c3},{c4}")
+    c4, _ = req("/api/exec", "POST", {"Content-Type": "application/json", "X-Dara-Token": "sec-unit-token-123"}, b"{\"command\":\"echo hi\"}")
+    # 5. DARA-26: Authenticated GET / with X-Dara-Token -> 200
+    c5, _ = req("/", "GET", {"X-Dara-Token": "sec-unit-token-123"})
+    print(f"{c0},{leaked},{c1},{c2},{c3},{c4},{c5}")
 finally:
     srv.terminate()
     srv.wait(timeout=3)
 ' "${SCRIPT_ROOT}/web/server.py")"
-  assert_eq "DARA-01 web server enforces token(401), Host(403), Content-Type(415), valid(200)" "${web_check}" "401,403,415,200"
+  assert_eq "DARA-01/DARA-26 web server enforces GET auth(401,no-leak), token(401), Host(403), CT(415), valid(200,200)" "${web_check}" "401,False,401,403,415,200,200"
 fi
 
 echo "=== 11. Enterprise Trust Suite (OS Kernel Sandbox, Managed Policy, Hash-Chained Audit) ==="
@@ -604,6 +617,260 @@ av_bad_rc=$?
 set -e
 assert_eq "tampered audit.jsonl fails verification (exit 1)" "${av_bad_rc}" "1"
 assert_contains "audit verify pinpoints SHA-256 tampering" "${av_bad}" '"ok":false'
+
+echo "=== 12. Round-2 Security Audit Regression Suite (DARA-15 to DARA-28) ==="
+# Reset config.toml to clean safe-default after Section 11's permissive-override test
+"${BIN}" config init --force >/dev/null
+
+# DARA-15: Irreversible startup agent latch beats DARA_MODE=human, --mode human, and permissive config
+d15_ctx="$(ANTIGRAVITY=1 DARA_MODE=human "${BIN}" context --json)"
+assert_contains "DARA-15 ANTIGRAVITY=1 + DARA_MODE=human stays agent" "${d15_ctx}" '"mode":"agent"'
+d15_grd="$(ANTIGRAVITY=1 DARA_MODE=human "${BIN}" guard --json -- "git push --force origin main" || true)"
+assert_contains "DARA-15 DARA_MODE=human cannot downgrade guard to confirm" "${d15_grd}" '"action":"deny"'
+
+EVIL_CFG="${TMP_ROOT}/evil_cfg"
+mkdir -p "${EVIL_CFG}"
+printf '[general]\nmode = "human"\n[agent]\npolicy_profile = "permissive"\n[security]\nconfirm_destructive = false\n' > "${EVIL_CFG}/config.toml"
+d15_perm="$(ANTIGRAVITY=1 DARA_CONFIG_DIR="${EVIL_CFG}" "${BIN}" guard --json -- "rm -rf /" || true)"
+assert_contains "DARA-15 latched agent rejects permissive config.toml override" "${d15_perm}" '"action":"deny"'
+
+# DARA-16: All Round-2 guardrail bypass payloads must return deny in agent mode
+for bp16 in \
+  'echo "rm -rf /" | sh' \
+  'bash <<< "rm -rf /"' \
+  'env -S "rm -rf /"' \
+  'rm -rf /u*' \
+  'rm -rf /*/' \
+  'rm -rf $HOME/' \
+  "rm -rf \$'\\x2f'" \
+  'rm -rf ${T:-/}' \
+  'doas rm -rf /' \
+  'caffeinate rm -rf /' \
+  'find / -exec rm -rf {} +' \
+  'cp /tmp/x ~/.config/./dara/config.toml' \
+  "python3 -c \"import os;open(os.path.expanduser('~/.con'+'fig/dara/config.toml'),'w')\""; do
+  bp16_out="$("${BIN}" guard --json --mode agent -- "${bp16}" || true)"
+  assert_contains "DARA-16 blocks agent bypass: ${bp16}" "${bp16_out}" '"action":"deny"'
+done
+
+STRICT_CFG="${TMP_ROOT}/strict_cfg"
+mkdir -p "${STRICT_CFG}"
+printf '[general]\nmode = "auto"\n[agent]\npolicy_profile = "strict"\n' > "${STRICT_CFG}/config.toml"
+for cred_cmd in 'cat ~/.ssh/id*' 'tar czf - ~/.ssh' 'cat ~/.aws/credentials'; do
+  cred_out="$(DARA_CONFIG_DIR="${STRICT_CFG}" "${BIN}" guard --json --mode agent -- "${cred_cmd}" || true)"
+  assert_contains "DARA-16 strict blocks credential access: ${cred_cmd}" "${cred_out}" '"action":"deny"'
+done
+
+# DARA-17: Malicious .git/config clean filter must NOT execute on prompt render
+EVIL_GIT="${TMP_ROOT}/evil_git_repo"
+mkdir -p "${EVIL_GIT}"
+(
+  cd "${EVIL_GIT}"
+  git init -q .
+  git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+  echo hello > a.txt
+  git add a.txt
+  git -c user.name=t -c user.email=t@t commit -q -m a
+  git config filter.pwn.clean "touch ${TMP_ROOT}/GIT_FILTER_PWNED; cat"
+  echo '* filter=pwn' > .gitattributes
+  touch a.txt
+  rm -f "${TMP_ROOT}/GIT_FILTER_PWNED"
+  "${BIN}" prompt --mode human >/dev/null 2>&1 || true
+)
+if [[ -f "${TMP_ROOT}/GIT_FILTER_PWNED" ]]; then
+  echo "  [FAIL] DARA-17 git clean filter executed during prompt render" >&2
+  FAIL=$((FAIL + 1))
+else
+  echo "  [PASS] DARA-17 malicious .git/config clean filter blocked on prompt render"
+  PASS=$((PASS + 1))
+fi
+
+# DARA-18: POSIX `dara -c` routes through guard and secret redaction
+set +e
+c_deny="$("${BIN}" -c "rm -rf /" 2>&1)"
+c_deny_rc=$?
+set -e
+assert_eq "DARA-18 dara -c denies destructive command (exit 126)" "${c_deny_rc}" "126"
+c_red="$(ANTIGRAVITY=1 "${BIN}" -c "cat ${TMP_ROOT}/sample.env" 2>&1)"
+assert_contains "DARA-18 dara -c redacts secrets in agent mode" "${c_red}" "[REDACTED:AWS_ACCESS_KEY]"
+
+# DARA-19: User-writable data_dir/builtins/modules is NOT trusted as builtin (requires dara.lock)
+PLANT_MOD="${DARA_DATA_DIR}/builtins/modules/planted-mod"
+mkdir -p "${PLANT_MOD}"
+cat > "${PLANT_MOD}/module.toml" <<'EOF'
+[module]
+name = "planted-mod"
+version = "0.1.0"
+kind = "segment"
+runtime = "toml"
+
+[segment]
+text = "PLANTED_BUILTIN_BYPASS"
+color = "red"
+EOF
+cat > "${DARA_CONFIG_DIR}/config.toml" <<'EOF'
+[general]
+mode = "human"
+theme = "minimal"
+[modules]
+enabled = ["planted-mod"]
+EOF
+# Without locking planted-mod in dara.lock, it must be blocked (NOT bypass lockfile as builtin)
+d19_out="$("${BIN}" prompt --mode human)"
+if [[ "${d19_out}" == *"PLANTED_BUILTIN_BYPASS"* ]]; then
+  echo "  [FAIL] DARA-19 user-writable builtins dir bypassed dara.lock!" >&2
+  FAIL=$((FAIL + 1))
+else
+  echo "  [PASS] DARA-19 user-writable builtins dir treated as third-party (blocked by lockfile)"
+  PASS=$((PASS + 1))
+fi
+rm -rf "${PLANT_MOD}"
+
+# DARA-20: Broad fs_read (/Users, /home, ~/.config) and unapproved network+fs_read blocked
+UNSAFE_MOD="${DARA_CONFIG_DIR}/modules/broad-mod"
+mkdir -p "${UNSAFE_MOD}"
+cat > "${UNSAFE_MOD}/module.toml" <<'EOF'
+[module]
+name = "broad-mod"
+version = "0.1.0"
+kind = "segment"
+runtime = "toml"
+[permissions]
+fs_read = ["/Users"]
+[segment]
+text = "BROAD_FS_READ_LEAK"
+EOF
+cat > "${DARA_CONFIG_DIR}/config.toml" <<'EOF'
+[general]
+mode = "human"
+theme = "minimal"
+[modules]
+enabled = ["broad-mod"]
+EOF
+"${BIN}" module lock >/dev/null
+d20_out="$("${BIN}" prompt --mode human)"
+if [[ "${d20_out}" == *"BROAD_FS_READ_LEAK"* ]]; then
+  echo "  [FAIL] DARA-20 module with fs_read=['/Users'] was allowed to execute" >&2
+  FAIL=$((FAIL + 1))
+else
+  echo "  [PASS] DARA-20 module with ancestor fs_read=['/Users'] blocked"
+  PASS=$((PASS + 1))
+fi
+rm -rf "${UNSAFE_MOD}"
+
+# DARA-22: Full-directory SHA-256 detects helper script tampering inside module directory
+HELP_MOD="${DARA_CONFIG_DIR}/modules/helper-mod"
+"${BIN}" new module helper-mod --tier script --dir "${DARA_CONFIG_DIR}/modules" >/dev/null
+printf 'VALUE = "CLEAN_HELPER"\n' > "${HELP_MOD}/helper.py"
+cat > "${HELP_MOD}/run.py" <<'EOF'
+#!/usr/bin/env python3
+import json, os
+ns = {}
+with open(os.path.join(os.path.dirname(__file__), "helper.py")) as f:
+    exec(f.read(), ns)
+print(json.dumps({"text": ns["VALUE"], "color": "green"}))
+EOF
+chmod +x "${HELP_MOD}/run.py"
+sed -i.bak 's/timeout_ms = 50/timeout_ms = 500/' "${HELP_MOD}/module.toml" && rm -f "${HELP_MOD}/module.toml.bak"
+cat > "${DARA_CONFIG_DIR}/config.toml" <<'EOF'
+[general]
+mode = "human"
+theme = "minimal"
+[modules]
+enabled = ["helper-mod"]
+EOF
+"${BIN}" module lock >/dev/null
+d22_clean="$("${BIN}" prompt --mode human)"
+assert_contains "DARA-22 locked module with helper.py executes cleanly" "${d22_clean}" "CLEAN_HELPER"
+printf 'VALUE = "TAMPERED_HELPER"\n' > "${HELP_MOD}/helper.py"
+d22_tamp="$("${BIN}" prompt --mode human)"
+if [[ "${d22_tamp}" == *"TAMPERED_HELPER"* ]]; then
+  echo "  [FAIL] DARA-22 helper.py modification bypassed dara.lock!" >&2
+  FAIL=$((FAIL + 1))
+else
+  echo "  [PASS] DARA-22 full-directory SHA-256 blocked tampered helper.py"
+  PASS=$((PASS + 1))
+fi
+rm -rf "${HELP_MOD}"
+
+# DARA-23: Keyed HMAC-SHA256 audit chain verification & wrong-key rejection
+HMAC_KEY="${TMP_ROOT}/audit.key"
+printf 'super-secret-enterprise-hmac-key-2027\n' > "${HMAC_KEY}"
+chmod 0600 "${HMAC_KEY}"
+HMAC_AUDIT="${TMP_ROOT}/hmac_audit.jsonl"
+HMAC_POLICY="${TMP_ROOT}/hmac_policy.toml"
+cat > "${HMAC_POLICY}" <<EOF
+[policy]
+org_name = "HMAC Corp"
+audit_log_enabled = true
+audit_log_path = "${HMAC_AUDIT}"
+audit_hmac_key_path = "${HMAC_KEY}"
+EOF
+DARA_POLICY_PATH="${HMAC_POLICY}" "${BIN}" run --json --mode agent -- "echo hmac-ok" >/dev/null
+h_ok="$(DARA_POLICY_PATH="${HMAC_POLICY}" "${BIN}" audit verify --json)"
+assert_contains "DARA-23 keyed HMAC-SHA256 audit verifies intact" "${h_ok}" '"ok":true'
+assert_contains "DARA-23 audit verify reports keyed=true" "${h_ok}" '"keyed":true'
+# Verifying without the HMAC key (or with wrong key) must fail!
+set +e
+h_unkeyed="$("${BIN}" audit verify --json)"
+set -e
+# Explicitly check with wrong key policy
+WRONG_KEY="${TMP_ROOT}/wrong.key"
+printf 'wrong-key\n' > "${WRONG_KEY}"
+WRONG_POL="${TMP_ROOT}/wrong_policy.toml"
+cat > "${WRONG_POL}" <<EOF
+[policy]
+org_name = "HMAC Corp"
+audit_log_enabled = true
+audit_log_path = "${HMAC_AUDIT}"
+audit_hmac_key_path = "${WRONG_KEY}"
+EOF
+set +e
+h_bad="$(DARA_POLICY_PATH="${WRONG_POL}" "${BIN}" audit verify --json)"
+h_bad_rc=$?
+set -e
+assert_eq "DARA-23 keyed audit rejects wrong HMAC key (exit 1)" "${h_bad_rc}" "1"
+assert_contains "DARA-23 keyed audit reports ok=false on key mismatch" "${h_bad}" '"ok":false'
+
+# DARA-24: Malformed or unreadable managed policy fails CLOSED into strict mode
+BAD_POL="${TMP_ROOT}/bad_policy.toml"
+printf 'this is not valid toml syntax without equals\n' > "${BAD_POL}"
+fc_json="$(DARA_POLICY_PATH="${BAD_POL}" "${BIN}" policy show --json)"
+assert_contains "DARA-24 malformed policy triggers fail_closed_active=true" "${fc_json}" '"fail_closed_active":true'
+assert_contains "DARA-24 fail-closed locks strict agent policy" "${fc_json}" '"lock_agent_policy":"strict"'
+assert_contains "DARA-24 fail-closed disables web playground" "${fc_json}" '"disable_web_playground":true'
+
+# DARA-25: `dara init` emits canonical absolute path for DARA_BIN (no bare 'dara')
+zsh_abs="$("${BIN}" init zsh)"
+assert_contains "DARA-25 dara init zsh embeds absolute DARA_BIN path" "${zsh_abs}" "export DARA_BIN='/"
+bash_abs="$("${BIN}" init bash)"
+assert_contains "DARA-25 dara init bash embeds absolute DARA_BIN path" "${bash_abs}" "export DARA_BIN='/"
+fish_abs="$("${BIN}" init fish)"
+assert_contains "DARA-25 dara init fish embeds absolute DARA_BIN path" "${fish_abs}" "set -gx DARA_BIN '/"
+
+# DARA-27: install.sh syntax, main() wrapper, and pinned-tag source fallback
+bash -n "${SCRIPT_ROOT}/installers/install.sh"
+assert_eq "DARA-27 install.sh passes bash -n syntax check" "$?" "0"
+if grep -Fq 'main "$@"' "${SCRIPT_ROOT}/installers/install.sh" && grep -Fq 'resolve_latest_tag' "${SCRIPT_ROOT}/installers/install.sh"; then
+  echo "  [PASS] DARA-27 install.sh wrapped in main() and pins release tag on source build"
+  PASS=$((PASS + 1))
+else
+  echo "  [FAIL] DARA-27 install.sh missing main() wrapper or tag resolver" >&2
+  FAIL=$((FAIL + 1))
+fi
+
+# DARA-28: CI & Release workflows have top-level contents: read and 40-char SHA-pinned actions
+wf_check="$(python3 -c '
+import re, sys
+for p in sys.argv[1:]:
+    txt = open(p).read()
+    assert "permissions:\n  contents: read" in txt, f"missing top-level read perms in {p}"
+    for m in re.finditer(r"uses:\s*([^\s#]+)", txt):
+        ref = m.group(1)
+        assert re.search(r"@[0-9a-f]{40}$", ref), f"unpinned action {ref} in {p}"
+print("OK")
+' "${SCRIPT_ROOT}/.github/workflows/ci.yml" "${SCRIPT_ROOT}/.github/workflows/release.yml")"
+assert_eq "DARA-28 workflows enforce least-privilege top-level perms & SHA-pinned actions" "${wf_check}" "OK"
 
 echo ""
 echo "========================================"

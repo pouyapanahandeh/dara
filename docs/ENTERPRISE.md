@@ -11,7 +11,7 @@ Deploy a **root-owned, read-only (`0644`, owned by `root:wheel` or `root:root`)*
 - **macOS**: `/Library/Application Support/Dara/policy.toml`
 - **Linux**: `/etc/dara/policy.toml`
 
-When a system policy file exists, **Dara ignores user attempts to override or weaken locked controls** via `~/.config/dara/config.toml` or environment variables (including `DARA_POLICY_PATH`).
+When a system policy file exists, **Dara ignores user attempts to override or weaken locked controls** via `~/.config/dara/config.toml` or environment variables (including `DARA_POLICY_PATH`, `DARA_CONFIG_DIR`, `XDG_CONFIG_HOME`, and `DARA_DATA_DIR`). If the system policy file exists but is unreadable, symlinked, non-root-owned, group/world-writable, or malformed TOML, Dara **fails closed** into strict locked mode rather than silently disabling policy.
 
 ### Example Corporate `policy.toml`
 
@@ -25,8 +25,9 @@ allowed_modules = ["git-smart", "runtime-detect", "cloud-guard"]
 require_lockfile = true                # Fail closed if dara.lock is missing or SHA-256 mismatches
 require_os_sandbox = true              # Fail closed if Linux Landlock+seccomp or macOS Seatbelt cannot apply
 disable_web_playground = true          # Prevents launching web/server.py on corporate laptops
-audit_log_enabled = true               # Enables SHA-256 hash-chained SIEM audit log
+audit_log_enabled = true               # Enables hash-chained SIEM audit log
 audit_log_path = ""                    # Optional custom path (default: ~/.local/share/dara/audit.jsonl)
+audit_hmac_key_path = "/etc/dara/audit.key" # Optional keyed HMAC-SHA256 secret for tamper-proof chains
 extra_denied_commands = ["nc ", "ncat ", "scp "]
 extra_prod_patterns = ["corp-prod", "staging-eu", "prod-us"]
 ```
@@ -45,8 +46,8 @@ Every non-builtin `script` or `compiled` prompt module runs inside an OS kernel 
 
 | Platform | Kernel Mechanism | Enforced Restrictions |
 | :--- | :--- | :--- |
-| **Linux (>= 5.13)** | **Landlock LSM + seccomp-bpf + `PR_SET_NO_NEW_PRIVS` + `RLIMIT_*`** | Filesystem read restricted strictly to runtime libs + module dir + `permissions.fs_read`; all writes denied (`EACCES` + `RLIMIT_FSIZE=0`); `AF_INET`/`AF_INET6`/`AF_PACKET` sockets return `EACCES` when `network = false`. |
-| **macOS** | **Apple Seatbelt SBPL (`sandbox_init`) + `RLIMIT_*`** | `(deny default)` profile; reads restricted to runtime libs + module dir + `permissions.fs_read`; `(deny file-write*)`; `(deny network*)` when `network = false`. |
+| **Linux (>= 5.13)** | **Landlock LSM + seccomp-bpf + `PR_SET_NO_NEW_PRIVS` + `RLIMIT_*`** | Fails closed by default. Filesystem read restricted strictly to runtime libs + module dir + allowlisted `permissions.fs_read` (rejecting `$HOME` and ancestors); all writes denied (`EACCES` + `RLIMIT_FSIZE=0`); seccomp verifies `AUDIT_ARCH`, blocks `io_uring_setup` and `socketcall`, and blocks `AF_INET`/`AF_INET6`/`AF_PACKET`/`AF_UNIX` sockets when `network = false`. |
+| **macOS** | **Apple Seatbelt SBPL (`sandbox_init`) + `RLIMIT_*`** | Fails closed by default. `(deny default)` profile with minimal Mach service allowlist (blocking clipboard IPC), scoped `file-read-metadata`, reads restricted to runtime libs + module dir + allowlisted `permissions.fs_read`, `(deny file-write*)`, and `(deny network*)` when `network = false`. |
 
 Check active kernel sandbox status:
 ```bash
@@ -65,12 +66,12 @@ When `audit_log_enabled = true`, Dara writes one JSON object per line to `audit.
 ```
 
 - **Secret-Safe**: All summaries pass through Dara's secret redactor *before* hashing and writing.
-- **Tamper Detection**: Every entry chains `prev_hash` into its SHA-256 `hash`. Verify integrity locally or in periodic MDM compliance checks:
+- **Keyed Tamper Detection**: Every entry chains `prev_hash` into its hash. Configure `policy.audit_hmac_key_path` to switch from unkeyed SHA-256 to keyed **HMAC-SHA256**, preventing a user-level process from rewriting the file and recomputing hashes. Verify integrity locally or in periodic MDM compliance checks:
   ```bash
   dara audit verify --json
   dara audit tail --last 20 --json
   ```
-- **SIEM Forwarding**: Point Fluent Bit, Filebeat, Splunk Universal Forwarder, or Vector at `audit.jsonl` as standard NDJSON.
+- **SIEM Forwarding**: To detect log truncation as well, ship `audit.jsonl` in real time using Fluent Bit, Filebeat, Splunk Universal Forwarder, or Vector as standard NDJSON.
 
 ---
 
