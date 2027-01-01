@@ -426,7 +426,7 @@ int run_native_shell(Config cfg, const std::string& cli_mode_override) {
     }
 
     if (init_ctx.mode == SessionMode::Human && isatty(STDOUT_FILENO)) {
-        std::cout << "\033[1;38;5;75mDara Native Shell\033[0m \033[38;5;244mv0.1.0 · theme: "
+        std::cout << "\033[1;38;5;75mDara Native Shell\033[0m \033[38;5;244mv0.1.1 · theme: "
                   << cfg.theme << " · mode: " << mode_to_string(init_ctx.mode)
                   << " · type `help` for native commands\033[0m\n";
     }
