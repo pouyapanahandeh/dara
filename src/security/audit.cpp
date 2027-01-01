@@ -16,7 +16,7 @@ namespace {
 
 const char* kGenesisHash = "0000000000000000000000000000000000000000000000000000000000000000";
 
-std::string compute_entry_hash(const AuditEvent& e) {
+std::string compute_entry_hash(const AuditEvent& e, const std::string& hmac_key) {
     std::ostringstream payload;
     payload << e.prev_hash << "|"
             << e.seq << "|"
@@ -28,6 +28,9 @@ std::string compute_entry_hash(const AuditEvent& e) {
             << e.rule << "|"
             << e.cwd << "|"
             << e.summary;
+    if (!hmac_key.empty()) {
+        return hmac_sha256_hex(hmac_key, payload.str());
+    }
     return sha256_hex(payload.str());
 }
 
@@ -148,6 +151,14 @@ std::string resolve_audit_log_path(const Config& cfg) {
     return data_dir() + "/audit.jsonl";
 }
 
+std::string load_audit_hmac_key(const Config& cfg) {
+    if (cfg.audit_hmac_key_path.empty()) return "";
+    std::string kp = expand_home(cfg.audit_hmac_key_path);
+    auto txt = read_file_text(kp);
+    if (!txt) return "";
+    return trim(*txt);
+}
+
 bool append_audit_event(
     const Config& cfg,
     const std::string& mode,
@@ -206,8 +217,9 @@ bool append_audit_event(
     e.rule = rule;
     e.cwd = cwd;
     e.summary = redacted;
+    std::string hmac_key = load_audit_hmac_key(cfg);
     e.prev_hash = prev_hash;
-    e.hash = compute_entry_hash(e);
+    e.hash = compute_entry_hash(e, hmac_key);
 
     std::string line = serialize_audit_line(e) + "\n";
     lseek(fd, 0, SEEK_END);
@@ -218,9 +230,10 @@ bool append_audit_event(
     return written == static_cast<ssize_t>(line.size());
 }
 
-AuditVerifyResult verify_audit_log(const std::string& path) {
+AuditVerifyResult verify_audit_log(const std::string& path, const std::string& hmac_key) {
     AuditVerifyResult res;
     res.path = path;
+    res.keyed = !hmac_key.empty();
     if (!file_exists(path)) {
         res.ok = true;
         res.detail = "No audit log entries recorded yet.";
@@ -259,11 +272,12 @@ AuditVerifyResult verify_audit_log(const std::string& path) {
             res.detail = "Hash chain broken at seq " + std::to_string(e.seq) + " (prev_hash mismatch)";
             return res;
         }
-        std::string recomputed = compute_entry_hash(e);
+        std::string recomputed = compute_entry_hash(e, hmac_key);
         if (recomputed != e.hash) {
             res.ok = false;
             res.broken_at_seq = e.seq;
-            res.detail = "Entry tampered at seq " + std::to_string(e.seq) + " (SHA-256 mismatch)";
+            res.detail = std::string("Entry tampered at seq ") + std::to_string(e.seq) +
+                         (res.keyed ? " (HMAC-SHA256 mismatch)" : " (SHA-256 mismatch)");
             return res;
         }
         expected_prev = e.hash;
@@ -272,7 +286,8 @@ AuditVerifyResult verify_audit_log(const std::string& path) {
     }
 
     res.ok = true;
-    res.detail = "Hash chain verified across " + std::to_string(res.total_entries) + " entries.";
+    res.detail = std::string(res.keyed ? "Keyed HMAC-SHA256 chain verified across " : "Hash chain verified across ") +
+                 std::to_string(res.total_entries) + " entries.";
     return res;
 }
 
@@ -296,6 +311,7 @@ std::string audit_verify_to_json(const AuditVerifyResult& r) {
     std::ostringstream o;
     o << "{"
       << "\"ok\":" << (r.ok ? "true" : "false") << ","
+      << "\"keyed\":" << (r.keyed ? "true" : "false") << ","
       << "\"total_entries\":" << r.total_entries << ","
       << "\"broken_at_seq\":" << r.broken_at_seq << ","
       << "\"path\":\"" << json_escape(r.path) << "\","

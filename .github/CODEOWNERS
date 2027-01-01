@@ -1,0 +1,8 @@
+# Default repository owner for all files
+* @pouyapanahandeh
+
+# Security-critical paths
+/src/security/ @pouyapanahandeh
+/src/core/policy.* @pouyapanahandeh
+/installers/ @pouyapanahandeh
+/.github/workflows/ @pouyapanahandeh
