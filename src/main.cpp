@@ -22,7 +22,7 @@ using namespace dara;
 namespace {
 
 void print_help() {
-    std::cout << R"(Dara v0.1.0 — Modular, Fast, Secure Terminal for Humans & AI Agents
+    std::cout << R"(Dara v0.1.1 - Modular, Fast, Secure Terminal for Humans & AI Agents
 
 USAGE:
   dara                          Launch Native Interactive Shell (Primary Mode)
@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "-v" || cmd == "--version" || cmd == "version") {
-        std::cout << "dara 0.1.0\n";
+        std::cout << "dara 0.1.1\n";
         return 0;
     }
 
@@ -557,7 +557,7 @@ int main(int argc, char** argv) {
         if (has_flag(args, "--json")) {
             std::ostringstream o;
             o << "{"
-              << "\"version\":\"0.1.0\","
+              << "\"version\":\"0.1.1\","
               << "\"mode\":\"" << mode_to_string(ctx.mode) << "\","
               << "\"mode_reason\":\"" << json_escape(ctx.mode_reason) << "\","
               << "\"theme\":\"" << json_escape(cfg.theme) << "\","
@@ -578,7 +578,7 @@ int main(int argc, char** argv) {
               << "}";
             std::cout << o.str() << "\n";
         } else {
-            std::cout << "Dara Doctor v0.1.0\n"
+            std::cout << "Dara Doctor v0.1.1\n"
                       << "  [OK] Mode:           " << mode_to_string(ctx.mode) << " (" << ctx.mode_reason << ")\n"
                       << "  [OK] Theme:          " << cfg.theme << "\n"
                       << "  [OK] Prompt render:  " << prompt_ms << "ms (budget <= 50ms)\n"

@@ -50,7 +50,7 @@ echo "=== 1. Config & Doctor ==="
 out="$("${BIN}" config init)"
 assert_contains "config init creates config.toml" "${out}" "config.toml"
 doc_json="$("${BIN}" doctor --json)"
-assert_contains "doctor --json returns version" "${doc_json}" '"version":"0.1.0"'
+assert_contains "doctor --json returns version" "${doc_json}" '"version":"0.1.1"'
 assert_contains "doctor --json confirms history DB" "${doc_json}" '"history_db_open":true'
 if [[ "${DARA_SKIP_LATENCY_CHECK:-0}" == "1" ]]; then
   echo "  [PASS] doctor --json budget_ok skipped under ASan/UBSan instrumentation"
